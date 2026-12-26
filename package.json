@@ -1,18 +1,36 @@
 {
   "name": "drop-shelf",
   "version": "0.1.0",
-  "description": "A magnetic screen-edge file drop shelf with instant ZIP packing — sleek, local-first desktop productivity tool.",
+  "description": "A magnetic screen-edge file drop shelf with Apple HIG frosted glass UI and instant one-click ZIP archiving.",
   "main": "dist-electron/main.js",
   "author": "helloworld856",
   "license": "MIT",
+  "homepage": "https://github.com/helloworld856/drop-shelf#readme",
+  "bugs": {
+    "url": "https://github.com/helloworld856/drop-shelf/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/helloworld856/drop-shelf.git"
   },
+  "keywords": [
+    "electron",
+    "drop-shelf",
+    "dropover",
+    "yoink",
+    "file-shelf",
+    "desktop-utility",
+    "local-first",
+    "zip",
+    "productivity"
+  ],
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && electron-builder",
-    "build:dir": "tsc && vite build && electron-builder --dir",
+    "compile": "tsc && vite build",
+    "build": "npm run compile && electron-builder --publish never",
+    "build:win": "npm run compile && electron-builder --win --x64 --publish never",
+    "build:mac": "npm run compile && electron-builder --mac --arm64 --x64 --publish never",
+    "build:dir": "npm run compile && electron-builder --dir --publish never",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview"
   },
@@ -41,23 +59,53 @@
   "build": {
     "appId": "com.dropshelf.app",
     "productName": "DropShelf",
+    "icon": "build/icon.png",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist/**/*",
-      "dist-electron/**/*"
+      "dist-electron/**/*",
+      "package.json"
     ],
     "win": {
+      "icon": "build/icon.png",
       "target": [
-        "portable",
-        "nsis"
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
       ]
     },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "artifactName": "${productName}-${version}-Windows-${arch}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-Windows-${arch}-Portable.${ext}"
+    },
     "mac": {
+      "icon": "build/icon.png",
+      "category": "public.app-category.productivity",
+      "identity": null,
       "target": [
-        "dmg"
-      ]
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "artifactName": "${productName}-${version}-macOS-${arch}.${ext}"
     }
   }
 }

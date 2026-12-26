@@ -1,0 +1,17 @@
+name: ✨ 新功能建议 (Feature Request)
+description: 提议新的暂存架原地快捷工具或交互优化点子
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你希望新增什么功能或优化？
+      placeholder: 例如：希望支持在暂存架里一键把多张 PNG 压缩转成 WebP…
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 这个功能在什么日常工作流下最能帮到你？

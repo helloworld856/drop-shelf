@@ -1,13 +1,21 @@
 <div align="center">
 
-# 🧲 DropShelf
+<img src="./build/icon.png" width="84" height="84" alt="DropShelf App Icon" />
 
-**A magnetic screen-edge file drop shelf with instant one-click ZIP packing.**  
-**桌面边缘“磁吸暂存架” —— 随手甩入屏幕边缘暂存文件，跨窗口批量拖出或一键打包 ZIP 拖走。**
+# DropShelf
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-indigo.svg)](./LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0ea5e9.svg)](#)
-[![Built with Electron](https://img.shields.io/badge/Electron-React%20%2B%20TypeScript-6366f1.svg)](#)
+**A magnetic screen-edge file drop shelf crafted with Apple HIG frosted-glass aesthetics.**  
+**桌面边缘“磁吸暂存架” —— 随手甩入屏幕边缘暂存文件，跨窗口批量拖出，或一键归档为 ZIP 直接拖走。**
+
+[![CI](https://github.com/helloworld856/drop-shelf/actions/workflows/ci.yml/badge.svg)](https://github.com/helloworld856/drop-shelf/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/helloworld856/drop-shelf?color=007AFF&label=Release)](https://github.com/helloworld856/drop-shelf/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/helloworld856/drop-shelf/total?color=34C759&label=Downloads)](https://github.com/helloworld856/drop-shelf/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-1D1D1F.svg)](https://github.com/helloworld856/drop-shelf/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-8E8E93.svg)](./LICENSE)
+
+<br />
+
+<img src="./docs/assets/hero-preview.svg" width="100%" alt="DropShelf Light & Dark Frosted Glass UI Preview" />
 
 </div>
 
@@ -16,74 +24,97 @@
 ## ✨ Why DropShelf? / 为什么做这个工具？
 
 在日常办公和开发中，你是否经常遇到这些抓狂瞬间：
-- 想从 **3 个不同的文件夹** 挑几张图和文档发给微信好友，结果窗口切来切去？
-- 下载了一堆零散素材，想合并成一个 `.zip` 发邮件，还得专门去桌面新建文件夹、复制、右键压缩、发完再删掉？
+- 想从 **3 个不同的文件夹** 挑几张图和文档发给微信 / 飞书好友，结果窗口来回切到眼花？
+- 下载了一堆零散素材想合并成一个 `.zip` 发出去，还得专门去桌面新建文件夹、复制、右键压缩、发完再删掉？
 
-**DropShelf** 把 macOS 上备受好评的临时文件暂存体验（类似 Dropover / Yoink）带到了跨平台桌面，并内置了**原地一键打包 ZIP**：
-1. **磁吸呼出**：平时缩在屏幕边缘只留一条精致的发光细线（鼠标点击完全穿透，绝不遮挡底层窗口滚动条）；拖着文件贴近屏幕侧边或按下 `Alt + S`，毛玻璃抽屉自动丝滑弹出。
-2. **原生拖入 & 批量拖出**：支持任意文件、图片（自动生成高清缩略图）、文件夹混装，按住卡片或“批量拖出”胶囊即可原样拖入微信、浏览器上传框或资源管理器。
-3. **原地一键打包 ZIP**：选中暂存架里的零散文件，一键合并成 `.zip` 压缩包并直接置顶在架上，按住新生成的压缩包直接拖走发送！
-4. **100% 本地优先（Local-First）**：零联网、零遥测，移除暂存卡片绝不误删本地磁盘原文件。
+**DropShelf** 将 macOS 上备受好评的临时文件暂存体验（类似 Dropover / Yoink）带到了 **Windows 与 macOS**，并遵循 **Apple Human Interface Guidelines** 重新打磨了极简磨砂界面与原地归档体验：
 
----
-
-## 🚀 Features / 核心特性
-
-- 🍎 **Apple HIG 磨砂美学**：内置标志性的 **浅色奶白磨砂玻璃（Milk-Glass）** 与 **macOS 深空灰毛玻璃（Space Gray Vibrancy）** 双外观一键切换，搭配 macOS 拟物微质感文件夹与纸张文档缩略图、灵动岛式状态胶囊。
-- 🧲 **屏幕边缘磁吸感应**：平时化作 iPadOS Slide Over 风格的极简半透明边缘指示条（鼠标点击完全穿透）；支持左 / 右侧边自由切换，内置防误触驻留感应。
-- ⌨️ **全局快捷键随时召唤**：默认 `Alt + S`（冲突时自动回退至 `Ctrl/Cmd + Shift + S`），一键展开或收起。
-- 📌 **图钉固定模式（Pin）**：跨多个窗口连续收集资料时点击右上角图钉即可常驻展开。
-- 📦 **一键归档为 ZIP**：支持文件与文件夹递归打包、自动重名去重、自定义归档名称、归档后自动收起原文件，以及一键“存储到…”。
-- 🖼️ **相纸级图片缩略预览**：拖入 PNG / JPG / WebP / GIF 自动渲染带相纸白边与微阴影的高清缩略图。
+1. **磁吸呼出，平时隐形**：收起时化作屏幕边缘一条 **iPadOS Slide Over 风格半透明细条**（底层采用系统级点击穿透，绝不遮挡最大化窗口的滚动条与关闭按钮）；拖着文件贴近屏幕侧边或按下 `Alt + S`，磨砂抽屉自动丝滑滑出。
+2. **原生拖入 & 批量拖出**：支持任意文件、高清图片（带相纸边框实时缩略图）、文件夹混装；按住单行或底部 **`↗ 拖出`** 胶囊，即可通过操作系统原生拖拽直接丢进微信、浏览器上传框或资源管理器。
+3. **原地一键归档 ZIP**：点击底部 **`归档为 ZIP`** 胶囊，瞬间将零散文件与文件夹打包成压缩包并置顶选中，按住新生成的 `.zip` 即可直接拖走发送。
+4. **100% 本地优先（Local-First）**：零联网、零遥测，移出或清空暂存架绝不误删本地磁盘原文件。
 
 ---
 
-## 🛠️ Getting Started / 本地开发与打包
+## 📦 Download / 下载安装
 
-### 环境要求
-- **Node.js** >= 18
+前往 [**GitHub Releases**](https://github.com/helloworld856/drop-shelf/releases/latest) 下载最新打包好的安装包：
 
-### 安装与启动开发环境
+| 平台 | 安装包类型 | 说明 |
+| :--- | :--- | :--- |
+| **Windows (x64)** | `DropShelf-*-Windows-x64-Portable.exe` | **免安装便携版**，双击即用 |
+| **Windows (x64)** | `DropShelf-*-Windows-x64-Setup.exe` | 标准安装向导版（支持自定义安装目录与桌面快捷方式） |
+| **macOS (Apple Silicon)** | `DropShelf-*-macOS-arm64.dmg` | 适用于 M1 / M2 / M3 / M4 芯片 Mac |
+| **macOS (Intel)** | `DropShelf-*-macOS-x64.dmg` | 适用于 Intel 芯片 Mac |
 
-```bash
-# 1. 安装依赖
-npm install
-
-# 2. 启动开发模式（自动编译并拉起桌面磁吸架）
-npm run dev
-```
-
-### 打包桌面可执行程序（Windows `.exe` / macOS `.dmg`）
-
-```bash
-# 编译并生成安装包 / 免安装便携版到 release/ 目录
-npm run build
-```
+> **macOS 首次打开提示**：由于开源免费构建未附加付费 Apple 开发者签名，若提示“无法验证开发者”，拖入 `/Applications` 后在终端执行一行 `xattr -cr /Applications/DropShelf.app` 即可正常打开。
 
 ---
 
-## ⌨️ Shortcuts & Controls / 快捷操作指南
+## 🚀 Key Features / 核心特性
+
+- 🍎 **Apple HIG 双主题磨砂美学**：内置 **浅色奶白磨砂玻璃（Milk-Glass）** 与 **macOS 深空灰毛玻璃（Space Gray Vibrancy）** 一键切换，搭配拟物微质感天蓝文件夹、立体折角文档图标与灵动岛式状态胶囊。
+- 🧲 **防误触边缘磁吸感应**：支持屏幕左 / 右侧边自由切换，精准避开右上角窗口关闭按钮与底部系统托盘区。
+- ⌨️ **全局快捷键召唤**：默认 `Alt + S`（若被占用自动回退至 `Ctrl/Cmd + Shift + S`），随时展开或收起。
+- 📌 **图钉常驻模式（Pin）**：跨多个窗口连续收集资料时，点击顶部图钉即可保持常驻展开。
+- 🗂️ **智能 ZIP 归档**：支持自定义归档文件名、同名文件自动去重、文件夹层级保留，以及 iOS 风格开关“归档后收起原文件”。
+
+---
+
+## ⌨️ Controls / 快捷操作指南
 
 | 操作 | 说明 |
 | :--- | :--- |
 | `Alt + S` | 全局呼出 / 收起暂存架 |
-| **鼠标贴近屏幕侧边中部** | 自动滑出毛玻璃暂存架（支持正拖着文件时触发） |
-| **按住单个文件卡片向外拖** | 原生拖出该文件（若已勾选多项，则一并批量拖出） |
-| **按住“批量拖出”胶囊向外拖** | 一次性将全部（或已选）文件拖入微信 / 文件夹 / 浏览器 |
-| **双击文件卡片** | 使用系统默认程序打开该文件 |
-| **系统托盘图标** | 右键可切换左/右停靠边、固定状态或退出程序 |
+| **拖着文件贴近屏幕侧边中部** | 自动滑出暂存架接住文件 |
+| **单击文件行 / 顶部数量胶囊** | 选中或取消选中单项 / 一键全选 |
+| **按住文件行或底部 `↗ 拖出` 向外拖** | 原生单文件或批量拖出至微信、浏览器或文件夹 |
+| **双击文件行** | 使用系统默认应用打开该文件 |
+| **系统托盘右键菜单** | 切换左/右停靠边、图钉固定或退出 DropShelf |
 
 ---
 
-## 🗺️ Roadmap / 后续可扩展方向
+## 🛠️ Development & Build / 本地开发与打包
+
+环境要求：**Node.js >= 18**
+
+```bash
+# 1. 克隆仓库并安装依赖
+git clone https://github.com/helloworld856/drop-shelf.git
+cd drop-shelf
+npm install
+
+# 2. 启动本地开发模式（支持 Vite HMR 热更新）
+npm run dev
+
+# 3. 类型检查与生产编译
+npm run typecheck
+npm run compile
+
+# 4. 打包当前平台桌面端安装包（输出至 release/ 目录）
+npm run build
+```
+
+### 自动化发版（GitHub Actions）
+仓库已内置 [`.github/workflows/release.yml`](./.github/workflows/release.yml)，推送 `v*` 版本标签即可自动在云端并行构建 Windows `.exe` 与 macOS `.dmg` 并发布至 GitHub Releases：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+---
+
+## 🗺️ Roadmap / 后续计划
 
 - [ ] 图片原地无损压缩 & WebP / PNG / JPG 格式互转
 - [ ] 多张图片 / 文档一键合并为单个 PDF
 - [ ] 晃动鼠标在光标旁召唤临时悬浮窗
-- [ ] 文本片段、颜色色卡与剪贴板历史暂存
+- [ ] `Ctrl/Cmd + V` 直接粘贴剪贴板截图与文本片段暂存
 
 ---
 
-## 📄 License
+## 🤝 Contributing & License
 
-[MIT](./LICENSE)
+欢迎提交 [Issue](https://github.com/helloworld856/drop-shelf/issues) 或 Pull Request！详见 [CONTRIBUTING.md](./CONTRIBUTING.md)。  
+本项目基于 [MIT License](./LICENSE) 开源。
