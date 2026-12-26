@@ -1,0 +1,115 @@
+import React from 'react';
+import { ArrowDownToLine, FolderSearch, X } from 'lucide-react';
+import type { ShelfItem } from '../types/shelf';
+import { formatBytes, middleTruncate } from '../utils/format';
+import { AppleFileMiniature } from './AppleIcons';
+
+interface FileCardProps {
+  item: ShelfItem;
+  selected: boolean;
+  isDark: boolean;
+  onToggleSelect: (id: string) => void;
+  onRemove: (id: string) => void;
+  onDragStartItem: (e: React.DragEvent, item: ShelfItem) => void;
+  onReveal: (path: string) => void;
+  onOpen: (path: string) => void;
+  onSaveAs: (item: ShelfItem) => void;
+}
+
+export const FileCard: React.FC<FileCardProps> = ({
+  item,
+  selected,
+  isDark,
+  onToggleSelect,
+  onRemove,
+  onDragStartItem,
+  onReveal,
+  onOpen,
+  onSaveAs,
+}) => {
+  const rowClasses = selected
+    ? isDark
+      ? 'bg-[#0A84FF]/22 ring-1 ring-inset ring-[#0A84FF]/55'
+      : 'bg-[#007AFF]/12 ring-1 ring-inset ring-[#007AFF]/35'
+    : isDark
+      ? 'hover:bg-white/[0.06] active:bg-white/[0.09]'
+      : 'hover:bg-black/[0.045] active:bg-black/[0.075]';
+
+  const titleColor = isDark ? 'text-[#F5F5F7]' : 'text-[#1D1D1F]';
+  const metaColor = isDark ? 'text-[#98989D]' : 'text-[#86868B]';
+  const actionBtnClasses = isDark
+    ? 'text-[#98989D] hover:text-white hover:bg-white/12'
+    : 'text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.07]';
+
+  return (
+    <div
+      draggable
+      onDragStart={(e) => onDragStartItem(e, item)}
+      onClick={() => onToggleSelect(item.id)}
+      onDoubleClick={() => onOpen(item.path)}
+      title={`${item.name}\n按住直接拖出 · 单击选择 · 双击打开`}
+      className={`apple-item-enter group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-all duration-150 apple-spring cursor-grab active:cursor-grabbing ${rowClasses}`}
+    >
+      <AppleFileMiniature item={item} />
+
+      <div className="min-w-0 flex-1 pr-1">
+        <div className="flex items-center gap-1.5">
+          <span className={`text-[13px] font-medium leading-tight tracking-[-0.01em] truncate ${titleColor}`}>
+            {middleTruncate(item.name, 24)}
+          </span>
+        </div>
+
+        <div className={`flex items-center gap-1.5 mt-0.5 text-[11px] tabular-nums ${metaColor}`}>
+          <span>{item.isDirectory ? `文件夹 · ${formatBytes(item.size)}` : formatBytes(item.size)}</span>
+          {item.isZipResult && (
+            <>
+              <span>·</span>
+              <span className={isDark ? 'text-[#0A84FF] font-medium' : 'text-[#007AFF] font-medium'}>
+                新归档，可拖出
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Whisper-quiet hover circular actions */}
+      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 shrink-0">
+        {item.isZipResult && (
+          <button
+            type="button"
+            title="存储到…"
+            onClick={(e) => {
+              e.stopPropagation();
+              onSaveAs(item);
+            }}
+            className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${actionBtnClasses}`}
+          >
+            <ArrowDownToLine className="w-3.5 h-3.5 stroke-[2]" />
+          </button>
+        )}
+        <button
+          type="button"
+          title="在文件夹中显示"
+          onClick={(e) => {
+            e.stopPropagation();
+            onReveal(item.path);
+          }}
+          className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${actionBtnClasses}`}
+        >
+          <FolderSearch className="w-3.5 h-3.5 stroke-[1.9]" />
+        </button>
+        <button
+          type="button"
+          title="移出暂存架"
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove(item.id);
+          }}
+          className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${actionBtnClasses}`}
+        >
+          <X className="w-3.5 h-3.5 stroke-[2]" />
+        </button>
+      </div>
+    </div>
+  );
+};
