@@ -13,13 +13,15 @@ import {
   shell,
   Tray,
 } from 'electron';
-import type { DockSide, ShelfState } from '../src/types/shelf';
+import type { DockSide, FileActionResult, ShelfState } from '../src/types/shelf';
 import { createShelfIcon } from './iconHelper';
 import {
+  cleanupStaleStagingArchives,
   getDragIconForPaths,
   inspectFilePaths,
   packPathsToZip,
 } from './fileService';
+import { loadPreferences, savePreferences } from './store';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -29,14 +31,17 @@ const EDGE_TRIGGER_PX = 14;
 const EDGE_HANDLE_VERTICAL_PADDING = 60;
 const COLLAPSE_MARGIN_PX = 40;
 const AUTO_COLLAPSE_DELAY_MS = 550;
+const ACTIVE_POLL_MS = 75;
+const IDLE_PINNED_POLL_MS = 260;
 
-// DropShelf is 100% local-first; bypass system HTTP proxies so localhost/127.0.0.1 dev server never gets hijacked
+// DropShelf is 100% local-first; bypass system HTTP proxies so 127.0.0.1 dev server never gets hijacked
 app.commandLine.appendSwitch('no-proxy-server');
 app.commandLine.appendSwitch('proxy-bypass-list', '<-loopback>');
 
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let edgeTimer: NodeJS.Timeout | null = null;
+let currentPollIntervalMs = ACTIVE_POLL_MS;
 
 let dockSide: DockSide = 'right';
 let isPinned = false;
@@ -44,6 +49,7 @@ let isExpanded = true;
 let activeHotkey = 'Alt+S';
 let isModalOpen = false;
 let hasPointerEnteredSinceExpand = false;
+let wasCursorInsideWindow = false;
 let graceUntil = Date.now() + 3000;
 let outsideSince: number | null = null;
 let edgeHoverTicks = 0;
@@ -57,11 +63,23 @@ function getCurrentState(): ShelfState {
   };
 }
 
+function persistCurrentPrefs() {
+  savePreferences({ dockSide, isPinned });
+}
+
 function broadcastState() {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('shelf:state-changed', getCurrentState());
   }
   updateTrayMenu();
+  adjustSensorPollingRate();
+}
+
+function notifyMissingFiles(missingPaths: string[]) {
+  if (missingPaths.length === 0) return;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('shelf:files-missing', missingPaths);
+  }
 }
 
 function positionWindowOnEdge() {
@@ -69,19 +87,23 @@ function positionWindowOnEdge() {
   const primary = screen.getPrimaryDisplay();
   const { x, y, width, height } = primary.workArea;
 
-  const targetX =
-    dockSide === 'right' ? x + width - WINDOW_WIDTH : x;
-  const targetY = Math.round(y + (height - WINDOW_HEIGHT) / 2);
+  const clampedHeight = Math.min(WINDOW_HEIGHT, height);
+  const targetX = dockSide === 'right' ? x + width - WINDOW_WIDTH : x;
+  const targetY = Math.max(y, Math.round(y + (height - clampedHeight) / 2));
 
   mainWindow.setBounds({
     x: targetX,
     y: targetY,
     width: WINDOW_WIDTH,
-    height: WINDOW_HEIGHT,
+    height: clampedHeight,
   });
 }
 
-function setExpanded(nextExpanded: boolean, withGraceMs = 0, requireEnterToAutoHide = false) {
+function setExpanded(
+  nextExpanded: boolean,
+  withGraceMs = 0,
+  requireEnterToAutoHide = false
+) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (nextExpanded && withGraceMs > 0) {
     graceUntil = Math.max(graceUntil, Date.now() + withGraceMs);
@@ -106,78 +128,85 @@ function setExpanded(nextExpanded: boolean, withGraceMs = 0, requireEnterToAutoH
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.showInactive();
   } else {
+    wasCursorInsideWindow = false;
     mainWindow.setIgnoreMouseEvents(true, { forward: true });
   }
 
   broadcastState();
 }
 
-function startEdgeSensor() {
-  if (edgeTimer) clearInterval(edgeTimer);
+function runEdgeSensorTick() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
 
-  edgeTimer = setInterval(() => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+  const cursor = screen.getCursorScreenPoint();
+  const bounds = mainWindow.getBounds();
+  const workArea = screen.getPrimaryDisplay().workArea;
 
-    const cursor = screen.getCursorScreenPoint();
-    const bounds = mainWindow.getBounds();
-    const primary = screen.getPrimaryDisplay();
-    const workArea = primary.workArea;
+  const strictlyInsideWindow =
+    cursor.x >= bounds.x &&
+    cursor.x <= bounds.x + bounds.width &&
+    cursor.y >= bounds.y &&
+    cursor.y <= bounds.y + bounds.height;
 
-    if (!isExpanded) {
-      // Check if cursor is near the vertical handle band on the docked screen edge
-      const inVerticalBand =
-        cursor.y >= bounds.y + EDGE_HANDLE_VERTICAL_PADDING &&
-        cursor.y <= bounds.y + bounds.height - EDGE_HANDLE_VERTICAL_PADDING;
+  if (wasCursorInsideWindow && !strictlyInsideWindow) {
+    wasCursorInsideWindow = false;
+    mainWindow.webContents.send('shelf:cursor-left');
+  } else if (strictlyInsideWindow) {
+    wasCursorInsideWindow = true;
+  }
 
-      const nearEdge =
-        dockSide === 'right'
-          ? cursor.x >= workArea.x + workArea.width - EDGE_TRIGGER_PX
-          : cursor.x <= workArea.x + EDGE_TRIGGER_PX;
+  if (!isExpanded) {
+    const inVerticalBand =
+      cursor.y >= bounds.y + EDGE_HANDLE_VERTICAL_PADDING &&
+      cursor.y <= bounds.y + bounds.height - EDGE_HANDLE_VERTICAL_PADDING;
 
-      if (inVerticalBand && nearEdge) {
-        edgeHoverTicks++;
-        if (edgeHoverTicks >= 1) {
-          edgeHoverTicks = 0;
-          setExpanded(true, 1200, false);
-        }
-      } else {
+    const nearEdge =
+      dockSide === 'right'
+        ? cursor.x >= workArea.x + workArea.width - EDGE_TRIGGER_PX
+        : cursor.x <= workArea.x + EDGE_TRIGGER_PX;
+
+    if (inVerticalBand && nearEdge) {
+      edgeHoverTicks++;
+      if (edgeHoverTicks >= 1) {
         edgeHoverTicks = 0;
+        setExpanded(true, 1200, false);
       }
-      return;
-    }
-
-    const strictlyInsideWindow =
-      cursor.x >= bounds.x &&
-      cursor.x <= bounds.x + bounds.width &&
-      cursor.y >= bounds.y &&
-      cursor.y <= bounds.y + bounds.height;
-
-    if (strictlyInsideWindow) {
-      hasPointerEnteredSinceExpand = true;
-    }
-
-    // Currently expanded: wait until user has entered at least once (when summoned via startup/hotkey/tray)
-    if (isPinned || isModalOpen || !hasPointerEnteredSinceExpand || Date.now() < graceUntil) {
-      outsideSince = null;
-      return;
-    }
-
-    const insideWithMargin =
-      cursor.x >= bounds.x - COLLAPSE_MARGIN_PX &&
-      cursor.x <= bounds.x + bounds.width + COLLAPSE_MARGIN_PX &&
-      cursor.y >= bounds.y - COLLAPSE_MARGIN_PX &&
-      cursor.y <= bounds.y + bounds.height + COLLAPSE_MARGIN_PX;
-
-    if (insideWithMargin) {
-      outsideSince = null;
     } else {
-      if (outsideSince === null) {
-        outsideSince = Date.now();
-      } else if (Date.now() - outsideSince >= AUTO_COLLAPSE_DELAY_MS) {
-        setExpanded(false);
-      }
+      edgeHoverTicks = 0;
     }
-  }, 70);
+    return;
+  }
+
+  if (strictlyInsideWindow) {
+    hasPointerEnteredSinceExpand = true;
+  }
+
+  if (isPinned || isModalOpen || !hasPointerEnteredSinceExpand || Date.now() < graceUntil) {
+    outsideSince = null;
+    return;
+  }
+
+  const insideWithMargin =
+    cursor.x >= bounds.x - COLLAPSE_MARGIN_PX &&
+    cursor.x <= bounds.x + bounds.width + COLLAPSE_MARGIN_PX &&
+    cursor.y >= bounds.y - COLLAPSE_MARGIN_PX &&
+    cursor.y <= bounds.y + bounds.height + COLLAPSE_MARGIN_PX;
+
+  if (insideWithMargin) {
+    outsideSince = null;
+  } else if (outsideSince === null) {
+    outsideSince = Date.now();
+  } else if (Date.now() - outsideSince >= AUTO_COLLAPSE_DELAY_MS) {
+    setExpanded(false);
+  }
+}
+
+function adjustSensorPollingRate() {
+  const desiredMs = isExpanded && isPinned ? IDLE_PINNED_POLL_MS : ACTIVE_POLL_MS;
+  if (edgeTimer && currentPollIntervalMs === desiredMs) return;
+  currentPollIntervalMs = desiredMs;
+  if (edgeTimer) clearInterval(edgeTimer);
+  edgeTimer = setInterval(runEdgeSensorTick, currentPollIntervalMs);
 }
 
 function updateTrayMenu() {
@@ -187,7 +216,10 @@ function updateTrayMenu() {
       label: isExpanded ? '收起暂存架' : `呼出暂存架 (${activeHotkey})`,
       click: () => {
         if (isExpanded) {
-          isPinned = false;
+          if (isPinned) {
+            isPinned = false;
+            persistCurrentPrefs();
+          }
           setExpanded(false);
         } else {
           setExpanded(true, 4500, true);
@@ -200,7 +232,10 @@ function updateTrayMenu() {
       checked: isPinned,
       click: (item) => {
         isPinned = item.checked;
-        if (isPinned) setExpanded(true, 1000);
+        persistCurrentPrefs();
+        if (isPinned) {
+          setExpanded(true, 1000);
+        }
         broadcastState();
       },
     },
@@ -211,6 +246,7 @@ function updateTrayMenu() {
       checked: dockSide === 'right',
       click: () => {
         dockSide = 'right';
+        persistCurrentPrefs();
         positionWindowOnEdge();
         setExpanded(true, 3000);
         broadcastState();
@@ -222,6 +258,7 @@ function updateTrayMenu() {
       checked: dockSide === 'left',
       click: () => {
         dockSide = 'left';
+        persistCurrentPrefs();
         positionWindowOnEdge();
         setExpanded(true, 3000);
         broadcastState();
@@ -239,7 +276,8 @@ function updateTrayMenu() {
 }
 
 function setupTray() {
-  const icon = createShelfIcon(32, false);
+  const iconSize = process.platform === 'darwin' ? 22 : 32;
+  const icon = createShelfIcon(iconSize, false);
   tray = new Tray(icon);
   tray.setToolTip(`DropShelf 磁吸暂存架 (${activeHotkey})`);
   tray.on('click', () => {
@@ -259,6 +297,7 @@ function registerShortcuts() {
       if (isExpanded) {
         if (isPinned) {
           isPinned = false;
+          persistCurrentPrefs();
         }
         setExpanded(false);
       } else {
@@ -272,11 +311,33 @@ function registerShortcuts() {
   }
 }
 
+async function openPickerDialog(pickDirectories: boolean) {
+  if (!mainWindow || mainWindow.isDestroyed()) return [];
+  isModalOpen = true;
+  try {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: pickDirectories ? '添加文件夹到暂存架' : '添加文件到暂存架',
+      properties: [
+        pickDirectories ? 'openDirectory' : 'openFile',
+        'multiSelections',
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return [];
+    }
+    return inspectFilePaths(result.filePaths);
+  } finally {
+    isModalOpen = false;
+    graceUntil = Date.now() + 2000;
+  }
+}
+
 function setupIpcHandlers() {
   ipcMain.handle('shelf:get-state', () => getCurrentState());
 
   ipcMain.handle('shelf:set-pinned', (_event, pinned: boolean) => {
     isPinned = Boolean(pinned);
+    persistCurrentPrefs();
     if (isPinned) {
       setExpanded(true, 1000);
     }
@@ -286,6 +347,7 @@ function setupIpcHandlers() {
 
   ipcMain.handle('shelf:set-dock-side', (_event, side: DockSide) => {
     dockSide = side === 'left' ? 'left' : 'right';
+    persistCurrentPrefs();
     positionWindowOnEdge();
     setExpanded(true, 2500);
     broadcastState();
@@ -293,53 +355,64 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle('shelf:set-expanded', (_event, expanded: boolean) => {
-    if (!expanded && isPinned) {
+    const next = Boolean(expanded);
+    const prevExpanded = isExpanded;
+    let pinChanged = false;
+    if (!next && isPinned) {
       isPinned = false;
+      pinChanged = true;
+      persistCurrentPrefs();
     }
-    setExpanded(Boolean(expanded), expanded ? 3500 : 0);
-    broadcastState();
+    setExpanded(next, next ? 3500 : 0);
+    if (pinChanged && prevExpanded === next) {
+      broadcastState();
+    }
     return getCurrentState();
   });
 
   ipcMain.handle('shelf:inspect-files', async (_event, paths: string[]) => {
-    return inspectFilePaths(paths);
+    return inspectFilePaths(Array.isArray(paths) ? paths : []);
   });
 
-  ipcMain.handle('shelf:pick-files', async () => {
-    if (!mainWindow) return [];
-    isModalOpen = true;
-    try {
-      const result = await dialog.showOpenDialog(mainWindow, {
-        title: '添加文件到 DropShelf 暂存架',
-        properties: ['openFile', 'multiSelections'],
-      });
-      if (result.canceled || result.filePaths.length === 0) {
-        return [];
-      }
-      return inspectFilePaths(result.filePaths);
-    } finally {
-      isModalOpen = false;
-      graceUntil = Date.now() + 2000;
-    }
-  });
+  ipcMain.handle('shelf:pick-files', () => openPickerDialog(false));
+  ipcMain.handle('shelf:pick-folders', () => openPickerDialog(true));
 
   ipcMain.on('shelf:start-drag', (event, rawPaths: string[]) => {
-    const validPaths = (rawPaths || []).filter(Boolean);
-    if (validPaths.length === 0) return;
+    const requested = (Array.isArray(rawPaths) ? rawPaths : []).filter(Boolean);
+    if (requested.length === 0) return;
+
+    const existing: string[] = [];
+    const missing: string[] = [];
+    for (const p of requested) {
+      if (fsSync.existsSync(p)) {
+        existing.push(p);
+      } else {
+        missing.push(p);
+      }
+    }
+
+    if (missing.length > 0) {
+      notifyMissingFiles(missing);
+    }
+    if (existing.length === 0) return;
 
     graceUntil = Date.now() + 2500;
-    const icon = getDragIconForPaths(validPaths);
-    if (validPaths.length === 1) {
-      event.sender.startDrag({
-        file: validPaths[0],
-        icon,
-      });
-    } else {
-      event.sender.startDrag({
-        file: validPaths[0],
-        files: validPaths,
-        icon,
-      });
+    try {
+      const icon = getDragIconForPaths(existing);
+      if (existing.length === 1) {
+        event.sender.startDrag({
+          file: existing[0],
+          icon,
+        });
+      } else {
+        event.sender.startDrag({
+          file: existing[0],
+          files: existing,
+          icon,
+        });
+      }
+    } catch {
+      // Prevent uncaught Win32 OLE drag exceptions from crashing main process
     }
   });
 
@@ -347,25 +420,42 @@ function setupIpcHandlers() {
     'shelf:pack-zip',
     async (_event, paths: string[], customName?: string) => {
       graceUntil = Date.now() + 3000;
-      return packPathsToZip(paths, customName);
+      const requested = (Array.isArray(paths) ? paths : []).filter(Boolean);
+      const missing = requested.filter((p) => !fsSync.existsSync(p));
+      if (missing.length > 0) {
+        notifyMissingFiles(missing);
+      }
+      return packPathsToZip(requested, customName);
     }
   );
 
   ipcMain.handle(
     'shelf:save-as',
-    async (_event, sourcePath: string, defaultName: string) => {
-      if (!mainWindow) return false;
+    async (_event, sourcePath: string, defaultName: string): Promise<FileActionResult> => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        return { ok: false, error: '窗口未就绪' };
+      }
+      if (!sourcePath || !fsSync.existsSync(sourcePath)) {
+        if (sourcePath) notifyMissingFiles([sourcePath]);
+        return { ok: false, missing: true, error: '原归档文件已不存在' };
+      }
+
       isModalOpen = true;
       try {
         const res = await dialog.showSaveDialog(mainWindow, {
-          title: '保存文件',
+          title: '存储归档文件',
           defaultPath: defaultName,
-          filters: [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
+          filters: [{ name: 'ZIP 归档', extensions: ['zip'] }],
         });
-        if (res.canceled || !res.filePath) return false;
+        if (res.canceled || !res.filePath) return { ok: false };
         await fs.copyFile(sourcePath, res.filePath);
         shell.showItemInFolder(res.filePath);
-        return true;
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : '存储文件失败',
+        };
       } finally {
         isModalOpen = false;
         graceUntil = Date.now() + 2000;
@@ -373,13 +463,32 @@ function setupIpcHandlers() {
     }
   );
 
-  ipcMain.handle('shelf:reveal-in-folder', (_event, filePath: string) => {
-    shell.showItemInFolder(filePath);
-  });
+  ipcMain.handle(
+    'shelf:reveal-in-folder',
+    (_event, filePath: string): FileActionResult => {
+      if (!filePath || !fsSync.existsSync(filePath)) {
+        if (filePath) notifyMissingFiles([filePath]);
+        return { ok: false, missing: true, error: '原文件已被移动或删除' };
+      }
+      shell.showItemInFolder(filePath);
+      return { ok: true };
+    }
+  );
 
-  ipcMain.handle('shelf:open-file', async (_event, filePath: string) => {
-    await shell.openPath(filePath);
-  });
+  ipcMain.handle(
+    'shelf:open-file',
+    async (_event, filePath: string): Promise<FileActionResult> => {
+      if (!filePath || !fsSync.existsSync(filePath)) {
+        if (filePath) notifyMissingFiles([filePath]);
+        return { ok: false, missing: true, error: '原文件已被移动或删除' };
+      }
+      const errMessage = await shell.openPath(filePath);
+      if (errMessage) {
+        return { ok: false, error: errMessage };
+      }
+      return { ok: true };
+    }
+  );
 
   ipcMain.on('shelf:quit', () => {
     app.quit();
@@ -414,6 +523,12 @@ function createWindow() {
     },
   });
 
+  // Prevent accidental file drops outside React handlers from navigating Chromium away from the app
+  mainWindow.webContents.on('will-navigate', (event) => {
+    event.preventDefault();
+  });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
   positionWindowOnEdge();
 
@@ -430,9 +545,10 @@ function createWindow() {
     }
   });
 
-  screen.on('display-metrics-changed', () => {
-    positionWindowOnEdge();
-  });
+  const handleDisplayChange = () => positionWindowOnEdge();
+  screen.on('display-metrics-changed', handleDisplayChange);
+  screen.on('display-added', handleDisplayChange);
+  screen.on('display-removed', handleDisplayChange);
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -444,13 +560,30 @@ if (!gotLock) {
   });
 
   app.whenReady().then(() => {
+    const prefs = loadPreferences();
+    dockSide = prefs.dockSide;
+    isPinned = prefs.isPinned;
+
     setupIpcHandlers();
     registerShortcuts();
     createWindow();
     setupTray();
-    startEdgeSensor();
+    adjustSensorPollingRate();
+
+    // Asynchronously prune temporary archives older than 24h without delaying startup
+    setTimeout(() => {
+      cleanupStaleStagingArchives();
+    }, 5000);
   });
 }
+
+app.on('activate', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+  } else {
+    setExpanded(true, 4500, true);
+  }
+});
 
 app.on('will-quit', () => {
   if (edgeTimer) clearInterval(edgeTimer);

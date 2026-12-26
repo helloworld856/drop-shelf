@@ -2,9 +2,16 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DockSide, DropShelfAPI, ShelfState } from '../src/types/shelf';
 
 const api: DropShelfAPI = {
-  getPathForFile: (file: File) => webUtils.getPathForFile(file),
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch {
+      return '';
+    }
+  },
   inspectFiles: (paths: string[]) => ipcRenderer.invoke('shelf:inspect-files', paths),
   pickFiles: () => ipcRenderer.invoke('shelf:pick-files'),
+  pickFolders: () => ipcRenderer.invoke('shelf:pick-folders'),
   startDrag: (paths: string[]) => ipcRenderer.send('shelf:start-drag', paths),
   packZip: (paths: string[], customName?: string) =>
     ipcRenderer.invoke('shelf:pack-zip', paths, customName),
@@ -22,6 +29,20 @@ const api: DropShelfAPI = {
     ipcRenderer.on('shelf:state-changed', handler);
     return () => {
       ipcRenderer.removeListener('shelf:state-changed', handler);
+    };
+  },
+  onCursorLeftWindow: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on('shelf:cursor-left', handler);
+    return () => {
+      ipcRenderer.removeListener('shelf:cursor-left', handler);
+    };
+  },
+  onFilesMissing: (callback: (missingPaths: string[]) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, paths: string[]) => callback(paths);
+    ipcRenderer.on('shelf:files-missing', handler);
+    return () => {
+      ipcRenderer.removeListener('shelf:files-missing', handler);
     };
   },
 };

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowUpRight,
   Check,
   ChevronLeft,
@@ -17,6 +18,18 @@ import type { ShelfItem, ShelfState } from './types/shelf';
 import { FileCard } from './components/FileCard';
 import { formatBytes } from './utils/format';
 
+const STAGED_STORAGE_KEY = 'dropshelf-staged-paths';
+const THEME_STORAGE_KEY = 'dropshelf-theme';
+
+interface ToastMessage {
+  text: string;
+  isWarning?: boolean;
+}
+
+function pathKey(p: string): string {
+  return p.replace(/\\/g, '/').toLowerCase();
+}
+
 export const App: React.FC = () => {
   const [shelfState, setShelfState] = useState<ShelfState>({
     dockSide: 'right',
@@ -25,45 +38,156 @@ export const App: React.FC = () => {
     hotkey: 'Alt+S',
   });
   const [isDark, setIsDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem('dropshelf-theme');
-    if (saved === 'dark') return true;
-    if (saved === 'light') return false;
-    return false; // Signature Apple Frosted Milk-Glass default
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark') return true;
+      if (saved === 'light') return false;
+    } catch {
+      // Ignore storage access errors
+    }
+    return false;
   });
   const [items, setItems] = useState<ShelfItem[]>([]);
+  const [hasHydratedItems, setHasHydratedItems] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isDragOver, setIsDragOver] = useState(false);
   const [isPacking, setIsPacking] = useState(false);
   const [customZipName, setCustomZipName] = useState('');
   const [clearAfterZip, setClearAfterZip] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastMessage | null>(null);
+
   const menuRef = useRef<HTMLDivElement>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isOutboundDragRef = useRef(false);
+  const outboundTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const toggleTheme = () => {
     setIsDark((prev) => {
       const next = !prev;
-      localStorage.setItem('dropshelf-theme', next ? 'dark' : 'light');
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next ? 'dark' : 'light');
+      } catch {
+        // Ignore storage errors
+      }
       return next;
     });
   };
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
+  const showToast = useCallback((text: string, isWarning = false) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setToast({ text, isWarning });
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
     }, 2400);
   }, []);
 
   useEffect(() => {
-    if (!window.dropShelf) return;
-    window.dropShelf.getState().then(setShelfState);
-    const unsub = window.dropShelf.onStateChanged((next) => {
-      setShelfState(next);
-    });
-    return unsub;
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (outboundTimerRef.current) clearTimeout(outboundTimerRef.current);
+    };
   }, []);
 
+  const clearOutboundDragLock = useCallback(() => {
+    isOutboundDragRef.current = false;
+    if (outboundTimerRef.current) {
+      clearTimeout(outboundTimerRef.current);
+      outboundTimerRef.current = null;
+    }
+  }, []);
+
+  // Sync window state, cursor-leave events, missing-file notifications, and rehydrate staged items
+  useEffect(() => {
+    if (!window.dropShelf) return;
+
+    window.dropShelf.getState().then(setShelfState);
+
+    const unsubState = window.dropShelf.onStateChanged((next) => {
+      setShelfState(next);
+      if (!next.isExpanded) {
+        setIsDragOver(false);
+        setShowMoreMenu(false);
+      }
+    });
+
+    const unsubCursorLeft = window.dropShelf.onCursorLeftWindow(() => {
+      setIsDragOver(false);
+      clearOutboundDragLock();
+    });
+
+    const unsubMissing = window.dropShelf.onFilesMissing((missingPaths) => {
+      if (!missingPaths || missingPaths.length === 0) return;
+      const missingKeys = new Set(missingPaths.map(pathKey));
+      setItems((prev) => {
+        const filtered = prev.filter((i) => !missingKeys.has(pathKey(i.path)));
+        if (filtered.length !== prev.length) {
+          const removedIds = new Set(
+            prev.filter((i) => missingKeys.has(pathKey(i.path))).map((i) => i.id)
+          );
+          setSelectedIds((sel) => {
+            const nextSel = new Set(sel);
+            removedIds.forEach((id) => nextSel.delete(id));
+            return nextSel;
+          });
+        }
+        return filtered;
+      });
+      showToast('原文件已被移动或删除，已从暂存架移除', true);
+    });
+
+    // Rehydrate saved paths from previous session (automatically pruning deleted files)
+    (async () => {
+      try {
+        const raw = localStorage.getItem(STAGED_STORAGE_KEY);
+        if (raw) {
+          const savedPaths = JSON.parse(raw);
+          if (Array.isArray(savedPaths) && savedPaths.length > 0) {
+            const restored = await window.dropShelf.inspectFiles(savedPaths);
+            if (restored.length > 0) {
+              setItems(restored);
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupt localStorage entries
+      } finally {
+        setHasHydratedItems(true);
+      }
+    })();
+
+    const handleWindowBlurOrDragEnd = () => {
+      setIsDragOver(false);
+      clearOutboundDragLock();
+    };
+
+    window.addEventListener('dragend', handleWindowBlurOrDragEnd);
+    window.addEventListener('blur', handleWindowBlurOrDragEnd);
+
+    return () => {
+      unsubState();
+      unsubCursorLeft();
+      unsubMissing();
+      window.removeEventListener('dragend', handleWindowBlurOrDragEnd);
+      window.removeEventListener('blur', handleWindowBlurOrDragEnd);
+    };
+  }, [clearOutboundDragLock, showToast]);
+
+  // Persist staged item paths whenever items change after initial hydration
+  useEffect(() => {
+    if (!hasHydratedItems) return;
+    try {
+      const paths = items.map((i) => i.path);
+      localStorage.setItem(STAGED_STORAGE_KEY, JSON.stringify(paths));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [items, hasHydratedItems]);
+
+  // Close popover menu when clicking outside
   useEffect(() => {
     if (!showMoreMenu) return;
     const handleOutside = (e: MouseEvent) => {
@@ -75,25 +199,72 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('mousedown', handleOutside);
   }, [showMoreMenu]);
 
+  // Keyboard shortcuts: Cmd/Ctrl+A (Select All), Delete/Backspace (Remove), Escape (Dismiss/Collapse)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInputFocused =
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+
+      if (e.key === 'Escape') {
+        setIsDragOver(false);
+        clearOutboundDragLock();
+        if (showMoreMenu) {
+          setShowMoreMenu(false);
+        } else if (selectedIds.size > 0) {
+          setSelectedIds(new Set());
+        } else if (!shelfState.isPinned && window.dropShelf) {
+          window.dropShelf.setExpanded(false);
+        }
+        return;
+      }
+
+      if (isInputFocused) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (items.length > 0) {
+          e.preventDefault();
+          setSelectedIds(new Set(items.map((i) => i.id)));
+        }
+        return;
+      }
+
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
+        e.preventDefault();
+        setItems((prev) => prev.filter((i) => !selectedIds.has(i.id)));
+        setSelectedIds(new Set());
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    clearOutboundDragLock,
+    items,
+    selectedIds,
+    shelfState.isPinned,
+    showMoreMenu,
+  ]);
+
   const mergeIncomingItems = useCallback(
     (incoming: ShelfItem[]) => {
       if (incoming.length === 0) return;
+      let addedCount = 0;
       setItems((prev) => {
-        const existingMap = new Map(prev.map((i) => [i.path, i]));
-        const nextList = [...prev];
-        let addedCount = 0;
+        const existingKeys = new Set(prev.map((i) => i.id));
+        const newUnique: ShelfItem[] = [];
         for (const item of incoming) {
-          if (!existingMap.has(item.path)) {
-            nextList.unshift(item);
-            existingMap.set(item.path, item);
-            addedCount++;
+          if (!existingKeys.has(item.id)) {
+            existingKeys.add(item.id);
+            newUnique.push(item);
           }
         }
-        if (addedCount > 0) {
-          showToast(`已暂存 ${addedCount} 个项目`);
-        }
-        return nextList;
+        addedCount = newUnique.length;
+        return addedCount > 0 ? [...newUnique, ...prev] : prev;
       });
+      if (addedCount > 0) {
+        showToast(`已暂存 ${addedCount} 个项目`);
+      }
     },
     [showToast]
   );
@@ -101,13 +272,17 @@ export const App: React.FC = () => {
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    // Do not display incoming drop overlay while dragging files OUT from within DropShelf itself
+    if (isOutboundDragRef.current) return;
     if (!isDragOver) setIsDragOver(true);
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+    if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) {
+      return;
+    }
     setIsDragOver(false);
   };
 
@@ -116,6 +291,11 @@ export const App: React.FC = () => {
     e.stopPropagation();
     setIsDragOver(false);
 
+    if (isOutboundDragRef.current) {
+      clearOutboundDragLock();
+      return;
+    }
+
     const fileList = Array.from(e.dataTransfer.files || []);
     if (fileList.length === 0) return;
 
@@ -123,23 +303,30 @@ export const App: React.FC = () => {
       .map((f) => window.dropShelf.getPathForFile(f))
       .filter(Boolean);
 
+    if (rawPaths.length === 0) return;
+
     const inspected = await window.dropShelf.inspectFiles(rawPaths);
     mergeIncomingItems(inspected);
   };
 
-  const handlePickFiles = async () => {
+  const handlePickFiles = useCallback(async () => {
     const picked = await window.dropShelf.pickFiles();
     mergeIncomingItems(picked);
-  };
+  }, [mergeIncomingItems]);
 
-  const toggleSelect = (id: string) => {
+  const handlePickFolders = useCallback(async () => {
+    const picked = await window.dropShelf.pickFolders();
+    mergeIncomingItems(picked);
+  }, [mergeIncomingItems]);
+
+  const toggleSelect = useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
   const toggleSelectAll = () => {
     if (selectedIds.size === items.length) {
@@ -149,14 +336,15 @@ export const App: React.FC = () => {
     }
   };
 
-  const removeItem = (id: string) => {
+  const removeItem = useCallback((id: string) => {
     setItems((prev) => prev.filter((i) => i.id !== id));
     setSelectedIds((prev) => {
+      if (!prev.has(id)) return prev;
       const next = new Set(prev);
       next.delete(id);
       return next;
     });
-  };
+  }, []);
 
   const clearAll = () => {
     setItems([]);
@@ -176,26 +364,36 @@ export const App: React.FC = () => {
     [targetItemsForAction]
   );
 
-  const handleNativeDragOut = (e: React.DragEvent, clickedItem?: ShelfItem) => {
-    e.preventDefault();
-    let pathsToDrag: string[] = [];
+  const handleNativeDragOut = useCallback(
+    (e: React.DragEvent, clickedItem?: ShelfItem) => {
+      e.preventDefault();
+      let pathsToDrag: string[] = [];
 
-    if (clickedItem) {
-      if (selectedIds.has(clickedItem.id) && selectedIds.size > 1) {
-        pathsToDrag = items
-          .filter((i) => selectedIds.has(i.id))
-          .map((i) => i.path);
+      if (clickedItem) {
+        if (selectedIds.has(clickedItem.id) && selectedIds.size > 1) {
+          pathsToDrag = items
+            .filter((i) => selectedIds.has(i.id))
+            .map((i) => i.path);
+        } else {
+          pathsToDrag = [clickedItem.path];
+        }
       } else {
-        pathsToDrag = [clickedItem.path];
+        pathsToDrag = targetItemsForAction.map((i) => i.path);
       }
-    } else {
-      pathsToDrag = targetItemsForAction.map((i) => i.path);
-    }
 
-    if (pathsToDrag.length > 0) {
-      window.dropShelf.startDrag(pathsToDrag);
-    }
-  };
+      if (pathsToDrag.length > 0) {
+        isOutboundDragRef.current = true;
+        setIsDragOver(false);
+        if (outboundTimerRef.current) clearTimeout(outboundTimerRef.current);
+        outboundTimerRef.current = setTimeout(() => {
+          isOutboundDragRef.current = false;
+        }, 4000);
+
+        window.dropShelf.startDrag(pathsToDrag);
+      }
+    },
+    [items, selectedIds, targetItemsForAction]
+  );
 
   const handlePackZip = async () => {
     if (targetItemsForAction.length === 0 || isPacking) return;
@@ -213,25 +411,50 @@ export const App: React.FC = () => {
         const remaining = clearAfterZip
           ? prev.filter((i) => !sourceIds.has(i.id))
           : prev;
-        return [zipItem, ...remaining.filter((i) => i.path !== zipItem.path)];
+        return [zipItem, ...remaining.filter((i) => i.id !== zipItem.id)];
       });
       setSelectedIds(new Set([zipItem.id]));
       setCustomZipName('');
       showToast(`已归档为 ${zipItem.name}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '归档失败';
-      showToast(msg);
+      showToast(msg, true);
     } finally {
       setIsPacking(false);
     }
   };
 
-  const handleSaveAs = async (item: ShelfItem) => {
-    const ok = await window.dropShelf.saveAs(item.path, item.name);
-    if (ok) {
-      showToast('已存储到文件夹');
-    }
-  };
+  const handleReveal = useCallback(
+    async (filePath: string) => {
+      const res = await window.dropShelf.revealInFolder(filePath);
+      if (!res.ok && res.error && !res.missing) {
+        showToast(res.error, true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpen = useCallback(
+    async (filePath: string) => {
+      const res = await window.dropShelf.openFile(filePath);
+      if (!res.ok && res.error && !res.missing) {
+        showToast(`无法打开：${res.error}`, true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleSaveAs = useCallback(
+    async (item: ShelfItem) => {
+      const res = await window.dropShelf.saveAs(item.path, item.name);
+      if (res.ok) {
+        showToast('已存储到文件夹');
+      } else if (res.error && !res.missing) {
+        showToast(res.error, true);
+      }
+    },
+    [showToast]
+  );
 
   const isRight = shelfState.dockSide === 'right';
 
@@ -251,7 +474,11 @@ export const App: React.FC = () => {
       <div
         className={`absolute top-1/2 -translate-y-1/2 z-20 transition-all duration-300 apple-spring ${
           isRight ? 'right-1' : 'left-1'
-        } ${shelfState.isExpanded ? 'opacity-0 scale-95 pointer-events-none' : 'opacity-100 scale-100'}`}
+        } ${
+          shelfState.isExpanded
+            ? 'opacity-0 scale-95 pointer-events-none'
+            : 'opacity-100 scale-100'
+        }`}
       >
         <div
           className={`flex flex-col items-center justify-center w-[6px] h-28 rounded-full transition-all ${
@@ -274,7 +501,9 @@ export const App: React.FC = () => {
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={`relative w-[332px] h-[516px] flex flex-col rounded-[22px] overflow-hidden transition-all duration-300 apple-spring ${
-          isDark ? 'apple-glass-dark text-[#F5F5F7]' : 'apple-glass-light text-[#1D1D1F]'
+          isDark
+            ? 'apple-glass-dark text-[#F5F5F7]'
+            : 'apple-glass-light text-[#1D1D1F]'
         } ${isRight ? 'mr-3.5' : 'ml-3.5'} ${
           isDragOver ? 'scale-[1.012] ring-2 ring-[#007AFF]/70' : 'scale-100'
         } ${
@@ -288,14 +517,22 @@ export const App: React.FC = () => {
         {/* Dynamic-Island style subtle top capsule toast */}
         <div
           className={`pointer-events-none absolute top-3 inset-x-0 z-40 flex justify-center transition-all duration-250 apple-spring ${
-            toast ? 'opacity-100 translate-y-0 scale-100' : 'opacity-0 -translate-y-2 scale-95'
+            toast
+              ? 'opacity-100 translate-y-0 scale-100'
+              : 'opacity-0 -translate-y-2 scale-95'
           }`}
         >
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1D1D1F]/92 text-white text-[11.5px] font-medium shadow-[0_6px_20px_rgba(0,0,0,0.25)]">
-            <span className="w-3.5 h-3.5 rounded-full bg-[#34C759] text-white flex items-center justify-center">
-              <Check className="w-2.5 h-2.5 stroke-[3]" />
-            </span>
-            <span>{toast}</span>
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1D1D1F]/92 text-white text-[11.5px] font-medium shadow-[0_6px_20px_rgba(0,0,0,0.25)] max-w-[300px]">
+            {toast?.isWarning ? (
+              <span className="w-3.5 h-3.5 rounded-full bg-[#FF9500] text-white flex items-center justify-center shrink-0">
+                <AlertCircle className="w-2.5 h-2.5 stroke-[2.8]" />
+              </span>
+            ) : (
+              <span className="w-3.5 h-3.5 rounded-full bg-[#34C759] text-white flex items-center justify-center shrink-0">
+                <Check className="w-2.5 h-2.5 stroke-[3]" />
+              </span>
+            )}
+            <span className="truncate">{toast?.text}</span>
           </div>
         </div>
 
@@ -318,7 +555,9 @@ export const App: React.FC = () => {
         )}
 
         {/* Minimalist macOS Top Bar */}
-        <header className={`flex items-center justify-between px-4 pt-3.5 pb-2.5 border-b ${dividerColor}`}>
+        <header
+          className={`flex items-center justify-between px-4 pt-3.5 pb-2.5 border-b ${dividerColor}`}
+        >
           <div className="flex items-center gap-2">
             <span className="text-[13.5px] font-semibold tracking-[-0.015em]">
               暂存架
@@ -327,7 +566,7 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={toggleSelectAll}
-                title="点击全选或取消选择"
+                title="点击全选或取消选择 (Ctrl+A)"
                 className={`text-[11px] px-1.5 py-0.5 rounded-full tabular-nums transition-colors ${
                   selectedIds.size > 0
                     ? 'bg-[#007AFF] text-white font-medium'
@@ -336,7 +575,9 @@ export const App: React.FC = () => {
                       : 'bg-black/[0.06] text-[#6E6E73] hover:text-[#1D1D1F]'
                 }`}
               >
-                {selectedIds.size > 0 ? `已选 ${selectedIds.size}` : items.length}
+                {selectedIds.size > 0
+                  ? `已选 ${selectedIds.size}`
+                  : items.length}
               </button>
             )}
           </div>
@@ -358,7 +599,9 @@ export const App: React.FC = () => {
             <button
               type="button"
               title={isRight ? '移至屏幕左侧' : '移至屏幕右侧'}
-              onClick={() => window.dropShelf.setDockSide(isRight ? 'left' : 'right')}
+              onClick={() =>
+                window.dropShelf.setDockSide(isRight ? 'left' : 'right')
+              }
               className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${headerBtnBase}`}
             >
               {isRight ? (
@@ -400,7 +643,6 @@ export const App: React.FC = () => {
         <main className="flex-1 overflow-y-auto px-2.5 py-2 space-y-0.5">
           {items.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center px-7">
-              {/* Concentric subtle Apple drop target */}
               <div
                 className={`w-16 h-16 rounded-[18px] flex items-center justify-center mb-4 border border-dashed transition-colors ${
                   isDark
@@ -426,17 +668,30 @@ export const App: React.FC = () => {
                 跨窗口收集零散文件，随时批量拖出，或一键归档为 ZIP 压缩包。
               </p>
 
-              <button
-                type="button"
-                onClick={handlePickFiles}
-                className={`mt-5 px-4 py-1.5 rounded-full text-[12px] font-medium transition-all active:scale-[0.97] ${
-                  isDark
-                    ? 'bg-white/10 hover:bg-white/15 text-white'
-                    : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
-                }`}
-              >
-                选择文件…
-              </button>
+              <div className="mt-5 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePickFiles}
+                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-all active:scale-[0.97] ${
+                    isDark
+                      ? 'bg-white/10 hover:bg-white/15 text-white'
+                      : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
+                  }`}
+                >
+                  选择文件…
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePickFolders}
+                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-all active:scale-[0.97] ${
+                    isDark
+                      ? 'bg-white/[0.06] hover:bg-white/12 text-[#98989D] hover:text-white'
+                      : 'bg-black/[0.04] hover:bg-black/[0.08] text-[#6E6E73] hover:text-[#1D1D1F]'
+                  }`}
+                >
+                  选择文件夹…
+                </button>
+              </div>
 
               <span
                 className={`mt-6 text-[11px] ${
@@ -456,8 +711,8 @@ export const App: React.FC = () => {
                 onToggleSelect={toggleSelect}
                 onRemove={removeItem}
                 onDragStartItem={handleNativeDragOut}
-                onReveal={(p) => window.dropShelf.revealInFolder(p)}
-                onOpen={(p) => window.dropShelf.openFile(p)}
+                onReveal={handleReveal}
+                onOpen={handleOpen}
                 onSaveAs={handleSaveAs}
               />
             ))
@@ -467,7 +722,6 @@ export const App: React.FC = () => {
         {/* Clean Apple Control-Bar Footer (only visible when items exist) */}
         {items.length > 0 && (
           <footer className={`relative px-3 py-2.5 border-t ${dividerColor}`}>
-            {/* iOS/macOS Popover Menu for secondary options */}
             {showMoreMenu && (
               <div
                 ref={menuRef}
@@ -525,17 +779,31 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
-                <div className={`pt-2 border-t ${dividerColor} flex items-center justify-between`}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowMoreMenu(false);
-                      handlePickFiles();
-                    }}
-                    className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
-                  >
-                    添加更多文件…
-                  </button>
+                <div
+                  className={`pt-2 border-t ${dividerColor} flex items-center justify-between`}
+                >
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        handlePickFiles();
+                      }}
+                      className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
+                    >
+                      添加文件…
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        handlePickFolders();
+                      }}
+                      className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
+                    >
+                      添加文件夹…
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={clearAll}
@@ -577,7 +845,8 @@ export const App: React.FC = () => {
                   </>
                 ) : (
                   <span>
-                    归档为 ZIP ({targetItemsForAction.length} 项 · {formatBytes(totalTargetSize)})
+                    归档为 ZIP ({targetItemsForAction.length} 项 ·{' '}
+                    {formatBytes(totalTargetSize)})
                   </span>
                 )}
               </button>

@@ -19,21 +19,30 @@ export interface ShelfState {
   hotkey: string;
 }
 
+export interface FileActionResult {
+  ok: boolean;
+  missing?: boolean;
+  error?: string;
+}
+
 export interface DropShelfAPI {
   getPathForFile: (file: File) => string;
   inspectFiles: (paths: string[]) => Promise<ShelfItem[]>;
   pickFiles: () => Promise<ShelfItem[]>;
+  pickFolders: () => Promise<ShelfItem[]>;
   startDrag: (paths: string[]) => void;
   packZip: (paths: string[], customName?: string) => Promise<ShelfItem>;
-  saveAs: (sourcePath: string, defaultName: string) => Promise<boolean>;
-  revealInFolder: (filePath: string) => Promise<void>;
-  openFile: (filePath: string) => Promise<void>;
+  saveAs: (sourcePath: string, defaultName: string) => Promise<FileActionResult>;
+  revealInFolder: (filePath: string) => Promise<FileActionResult>;
+  openFile: (filePath: string) => Promise<FileActionResult>;
   getState: () => Promise<ShelfState>;
   setPinned: (pinned: boolean) => Promise<ShelfState>;
   setDockSide: (side: DockSide) => Promise<ShelfState>;
   setExpanded: (expanded: boolean) => Promise<ShelfState>;
   quitApp: () => void;
   onStateChanged: (callback: (state: ShelfState) => void) => () => void;
+  onCursorLeftWindow: (callback: () => void) => () => void;
+  onFilesMissing: (callback: (missingPaths: string[]) => void) => () => void;
 }
 
 declare global {
