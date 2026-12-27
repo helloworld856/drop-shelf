@@ -30,6 +30,11 @@ function pathKey(p: string): string {
   return p.replace(/\\/g, '/').toLowerCase();
 }
 
+function hasFilesPayload(e: React.DragEvent): boolean {
+  const types = e.dataTransfer?.types;
+  return Boolean(types && Array.from(types).includes('Files'));
+}
+
 export const App: React.FC = () => {
   const [shelfState, setShelfState] = useState<ShelfState>({
     dockSide: 'right',
@@ -61,6 +66,37 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isOutboundDragRef = useRef(false);
   const outboundTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragDepthRef = useRef(0);
+  const lastSelectedIdRef = useRef<string | null>(null);
+  const lastPersistedJsonRef = useRef<string | null>(null);
+
+  const targetItemsForAction = useMemo(() => {
+    if (selectedIds.size > 0) {
+      return items.filter((i) => selectedIds.has(i.id));
+    }
+    return items;
+  }, [items, selectedIds]);
+
+  const totalTargetSize = useMemo(
+    () => targetItemsForAction.reduce((acc, cur) => acc + cur.size, 0),
+    [targetItemsForAction]
+  );
+
+  // Snapshot latest state for stable callbacks so FileCard React.memo stays O(1) on selection toggles
+  const latestRef = useRef({
+    items,
+    selectedIds,
+    targetItemsForAction,
+    isPinned: shelfState.isPinned,
+    showMoreMenu,
+  });
+  latestRef.current = {
+    items,
+    selectedIds,
+    targetItemsForAction,
+    isPinned: shelfState.isPinned,
+    showMoreMenu,
+  };
 
   const toggleTheme = () => {
     setIsDark((prev) => {
@@ -100,6 +136,11 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const resetIncomingDragState = useCallback(() => {
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+  }, []);
+
   // Sync window state, cursor-leave events, missing-file notifications, and rehydrate staged items
   useEffect(() => {
     if (!window.dropShelf) return;
@@ -109,13 +150,13 @@ export const App: React.FC = () => {
     const unsubState = window.dropShelf.onStateChanged((next) => {
       setShelfState(next);
       if (!next.isExpanded) {
-        setIsDragOver(false);
+        resetIncomingDragState();
         setShowMoreMenu(false);
       }
     });
 
     const unsubCursorLeft = window.dropShelf.onCursorLeftWindow(() => {
-      setIsDragOver(false);
+      resetIncomingDragState();
       clearOutboundDragLock();
     });
 
@@ -144,6 +185,7 @@ export const App: React.FC = () => {
       try {
         const raw = localStorage.getItem(STAGED_STORAGE_KEY);
         if (raw) {
+          lastPersistedJsonRef.current = raw;
           const savedPaths = JSON.parse(raw);
           if (Array.isArray(savedPaths) && savedPaths.length > 0) {
             const restored = await window.dropShelf.inspectFiles(savedPaths);
@@ -160,7 +202,7 @@ export const App: React.FC = () => {
     })();
 
     const handleWindowBlurOrDragEnd = () => {
-      setIsDragOver(false);
+      resetIncomingDragState();
       clearOutboundDragLock();
     };
 
@@ -174,14 +216,17 @@ export const App: React.FC = () => {
       window.removeEventListener('dragend', handleWindowBlurOrDragEnd);
       window.removeEventListener('blur', handleWindowBlurOrDragEnd);
     };
-  }, [clearOutboundDragLock, showToast]);
+  }, [clearOutboundDragLock, resetIncomingDragState, showToast]);
 
-  // Persist staged item paths whenever items change after initial hydration
+  // Persist staged item paths only when serialized list actually changes
   useEffect(() => {
     if (!hasHydratedItems) return;
     try {
-      const paths = items.map((i) => i.path);
-      localStorage.setItem(STAGED_STORAGE_KEY, JSON.stringify(paths));
+      const serialized = JSON.stringify(items.map((i) => i.path));
+      if (serialized !== lastPersistedJsonRef.current) {
+        localStorage.setItem(STAGED_STORAGE_KEY, serialized);
+        lastPersistedJsonRef.current = serialized;
+      }
     } catch {
       // Ignore storage quota errors
     }
@@ -199,21 +244,22 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('mousedown', handleOutside);
   }, [showMoreMenu]);
 
-  // Keyboard shortcuts: Cmd/Ctrl+A (Select All), Delete/Backspace (Remove), Escape (Dismiss/Collapse)
+  // Stable global keyboard listener: Cmd/Ctrl+A (Select All), Delete/Backspace (Remove), Escape (Dismiss/Collapse)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isInputFocused =
         target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+      const current = latestRef.current;
 
       if (e.key === 'Escape') {
-        setIsDragOver(false);
+        resetIncomingDragState();
         clearOutboundDragLock();
-        if (showMoreMenu) {
+        if (current.showMoreMenu) {
           setShowMoreMenu(false);
-        } else if (selectedIds.size > 0) {
+        } else if (current.selectedIds.size > 0) {
           setSelectedIds(new Set());
-        } else if (!shelfState.isPinned && window.dropShelf) {
+        } else if (!current.isPinned && window.dropShelf) {
           window.dropShelf.setExpanded(false);
         }
         return;
@@ -222,74 +268,80 @@ export const App: React.FC = () => {
       if (isInputFocused) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
-        if (items.length > 0) {
+        if (current.items.length > 0) {
           e.preventDefault();
-          setSelectedIds(new Set(items.map((i) => i.id)));
+          setSelectedIds(new Set(current.items.map((i) => i.id)));
         }
         return;
       }
 
-      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.size > 0) {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && current.selectedIds.size > 0) {
         e.preventDefault();
-        setItems((prev) => prev.filter((i) => !selectedIds.has(i.id)));
+        const toRemove = current.selectedIds;
+        setItems((prev) => prev.filter((i) => !toRemove.has(i.id)));
         setSelectedIds(new Set());
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    clearOutboundDragLock,
-    items,
-    selectedIds,
-    shelfState.isPinned,
-    showMoreMenu,
-  ]);
+  }, [clearOutboundDragLock, resetIncomingDragState]);
 
   const mergeIncomingItems = useCallback(
     (incoming: ShelfItem[]) => {
       if (incoming.length === 0) return;
-      let addedCount = 0;
-      setItems((prev) => {
-        const existingKeys = new Set(prev.map((i) => i.id));
-        const newUnique: ShelfItem[] = [];
-        for (const item of incoming) {
-          if (!existingKeys.has(item.id)) {
-            existingKeys.add(item.id);
-            newUnique.push(item);
-          }
+      const existingIds = new Set(latestRef.current.items.map((i) => i.id));
+      const newUnique: ShelfItem[] = [];
+      for (const item of incoming) {
+        if (!existingIds.has(item.id)) {
+          existingIds.add(item.id);
+          newUnique.push(item);
         }
-        addedCount = newUnique.length;
-        return addedCount > 0 ? [...newUnique, ...prev] : prev;
-      });
-      if (addedCount > 0) {
-        showToast(`已暂存 ${addedCount} 个项目`);
+      }
+      if (newUnique.length > 0) {
+        setItems((prev) => {
+          const prevIds = new Set(prev.map((i) => i.id));
+          const filteredNew = newUnique.filter((i) => !prevIds.has(i.id));
+          return filteredNew.length > 0 ? [...filteredNew, ...prev] : prev;
+        });
+        showToast(`已暂存 ${newUnique.length} 个项目`);
       }
     },
     [showToast]
   );
 
-  const handleDragOver = (e: React.DragEvent) => {
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (isOutboundDragRef.current || !hasFilesPayload(e)) return;
     e.preventDefault();
     e.stopPropagation();
-    // Do not display incoming drop overlay while dragging files OUT from within DropShelf itself
-    if (isOutboundDragRef.current) return;
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (isOutboundDragRef.current || !hasFilesPayload(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
     if (!isDragOver) setIsDragOver(true);
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
+    if (isOutboundDragRef.current) return;
     e.preventDefault();
     e.stopPropagation();
-    if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) {
-      return;
+    if (dragDepthRef.current > 0) {
+      dragDepthRef.current -= 1;
     }
-    setIsDragOver(false);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
   };
 
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    setIsDragOver(false);
+    resetIncomingDragState();
 
     if (isOutboundDragRef.current) {
       clearOutboundDragLock();
@@ -319,7 +371,28 @@ export const App: React.FC = () => {
     mergeIncomingItems(picked);
   }, [mergeIncomingItems]);
 
-  const toggleSelect = useCallback((id: string) => {
+  const toggleSelect = useCallback((id: string, shiftKey = false) => {
+    const currentItems = latestRef.current.items;
+    const anchorId = lastSelectedIdRef.current;
+
+    if (shiftKey && anchorId && anchorId !== id) {
+      const anchorIdx = currentItems.findIndex((i) => i.id === anchorId);
+      const targetIdx = currentItems.findIndex((i) => i.id === id);
+      if (anchorIdx !== -1 && targetIdx !== -1) {
+        const start = Math.min(anchorIdx, targetIdx);
+        const end = Math.max(anchorIdx, targetIdx);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (let idx = start; idx <= end; idx++) {
+            next.add(currentItems[idx].id);
+          }
+          return next;
+        });
+        return;
+      }
+    }
+
+    lastSelectedIdRef.current = id;
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -337,6 +410,9 @@ export const App: React.FC = () => {
   };
 
   const removeItem = useCallback((id: string) => {
+    if (lastSelectedIdRef.current === id) {
+      lastSelectedIdRef.current = null;
+    }
     setItems((prev) => prev.filter((i) => i.id !== id));
     setSelectedIds((prev) => {
       if (!prev.has(id)) return prev;
@@ -347,43 +423,34 @@ export const App: React.FC = () => {
   }, []);
 
   const clearAll = () => {
+    lastSelectedIdRef.current = null;
     setItems([]);
     setSelectedIds(new Set());
     setShowMoreMenu(false);
   };
 
-  const targetItemsForAction = useMemo(() => {
-    if (selectedIds.size > 0) {
-      return items.filter((i) => selectedIds.has(i.id));
-    }
-    return items;
-  }, [items, selectedIds]);
-
-  const totalTargetSize = useMemo(
-    () => targetItemsForAction.reduce((acc, cur) => acc + cur.size, 0),
-    [targetItemsForAction]
-  );
-
   const handleNativeDragOut = useCallback(
     (e: React.DragEvent, clickedItem?: ShelfItem) => {
       e.preventDefault();
-      let pathsToDrag: string[] = [];
+      const { items: curItems, selectedIds: curSelected, targetItemsForAction: curTargets } =
+        latestRef.current;
 
+      let pathsToDrag: string[] = [];
       if (clickedItem) {
-        if (selectedIds.has(clickedItem.id) && selectedIds.size > 1) {
-          pathsToDrag = items
-            .filter((i) => selectedIds.has(i.id))
+        if (curSelected.has(clickedItem.id) && curSelected.size > 1) {
+          pathsToDrag = curItems
+            .filter((i) => curSelected.has(i.id))
             .map((i) => i.path);
         } else {
           pathsToDrag = [clickedItem.path];
         }
       } else {
-        pathsToDrag = targetItemsForAction.map((i) => i.path);
+        pathsToDrag = curTargets.map((i) => i.path);
       }
 
       if (pathsToDrag.length > 0) {
         isOutboundDragRef.current = true;
-        setIsDragOver(false);
+        resetIncomingDragState();
         if (outboundTimerRef.current) clearTimeout(outboundTimerRef.current);
         outboundTimerRef.current = setTimeout(() => {
           isOutboundDragRef.current = false;
@@ -392,7 +459,7 @@ export const App: React.FC = () => {
         window.dropShelf.startDrag(pathsToDrag);
       }
     },
-    [items, selectedIds, targetItemsForAction]
+    [resetIncomingDragState]
   );
 
   const handlePackZip = async () => {
@@ -413,6 +480,7 @@ export const App: React.FC = () => {
           : prev;
         return [zipItem, ...remaining.filter((i) => i.id !== zipItem.id)];
       });
+      lastSelectedIdRef.current = zipItem.id;
       setSelectedIds(new Set([zipItem.id]));
       setCustomZipName('');
       showToast(`已归档为 ${zipItem.name}`);
@@ -472,7 +540,7 @@ export const App: React.FC = () => {
     >
       {/* iPadOS Slide-Over style minimal frosted edge handle when collapsed */}
       <div
-        className={`absolute top-1/2 -translate-y-1/2 z-20 transition-all duration-300 apple-spring ${
+        className={`absolute top-1/2 -translate-y-1/2 z-20 transition-[transform,opacity] duration-300 apple-spring ${
           isRight ? 'right-1' : 'left-1'
         } ${
           shelfState.isExpanded
@@ -481,7 +549,7 @@ export const App: React.FC = () => {
         }`}
       >
         <div
-          className={`flex flex-col items-center justify-center w-[6px] h-28 rounded-full transition-all ${
+          className={`flex flex-col items-center justify-center w-[6px] h-28 rounded-full transition-colors ${
             isDark
               ? 'bg-white/40 shadow-[0_2px_10px_rgba(0,0,0,0.45),0_0_0_0.5px_rgba(0,0,0,0.5)]'
               : 'bg-black/30 shadow-[0_2px_10px_rgba(0,0,0,0.18),0_0_0_0.5px_rgba(255,255,255,0.7)]'
@@ -497,26 +565,29 @@ export const App: React.FC = () => {
 
       {/* Main Apple Floating Sheet */}
       <div
+        onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
-        className={`relative w-[332px] h-[516px] flex flex-col rounded-[22px] overflow-hidden transition-all duration-300 apple-spring ${
+        className={`relative w-[332px] h-[516px] flex flex-col rounded-[22px] overflow-hidden transition-[transform,opacity] duration-300 apple-spring will-change-transform ${
           isDark
             ? 'apple-glass-dark text-[#F5F5F7]'
             : 'apple-glass-light text-[#1D1D1F]'
         } ${isRight ? 'mr-3.5' : 'ml-3.5'} ${
-          isDragOver ? 'scale-[1.012] ring-2 ring-[#007AFF]/70' : 'scale-100'
+          isDragOver && shelfState.isExpanded
+            ? 'scale-[1.012] ring-2 ring-[#007AFF]/70'
+            : 'scale-100'
         } ${
           shelfState.isExpanded
             ? 'translate-x-0 opacity-100'
             : isRight
-              ? 'translate-x-[368px] opacity-90'
-              : '-translate-x-[368px] opacity-90'
+              ? 'translate-x-[360px] opacity-0 pointer-events-none'
+              : '-translate-x-[360px] opacity-0 pointer-events-none'
         }`}
       >
         {/* Dynamic-Island style subtle top capsule toast */}
         <div
-          className={`pointer-events-none absolute top-3 inset-x-0 z-40 flex justify-center transition-all duration-250 apple-spring ${
+          className={`pointer-events-none absolute top-3 inset-x-0 z-40 flex justify-center transition-[transform,opacity] duration-250 apple-spring ${
             toast
               ? 'opacity-100 translate-y-0 scale-100'
               : 'opacity-0 -translate-y-2 scale-95'
@@ -539,7 +610,7 @@ export const App: React.FC = () => {
         {/* Gentle Apple AirDrop-style Drop Overlay */}
         {isDragOver && (
           <div
-            className={`pointer-events-none absolute inset-2.5 z-30 rounded-[15px] flex flex-col items-center justify-center gap-2 transition-all ${
+            className={`pointer-events-none absolute inset-2.5 z-30 rounded-[15px] flex flex-col items-center justify-center gap-2 ${
               isDark
                 ? 'bg-[#1C1C1E]/88 ring-1 ring-inset ring-[#0A84FF]/60'
                 : 'bg-white/88 ring-1 ring-inset ring-[#007AFF]/45'
@@ -672,7 +743,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={handlePickFiles}
-                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-all active:scale-[0.97] ${
+                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-[background-color,transform] active:scale-[0.97] ${
                     isDark
                       ? 'bg-white/10 hover:bg-white/15 text-white'
                       : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
@@ -683,7 +754,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={handlePickFolders}
-                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-all active:scale-[0.97] ${
+                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-[background-color,color,transform] active:scale-[0.97] ${
                     isDark
                       ? 'bg-white/[0.06] hover:bg-white/12 text-[#98989D] hover:text-white'
                       : 'bg-black/[0.04] hover:bg-black/[0.08] text-[#6E6E73] hover:text-[#1D1D1F]'
@@ -821,7 +892,7 @@ export const App: React.FC = () => {
                 draggable
                 onDragStart={(e) => handleNativeDragOut(e)}
                 title="按住直接将文件批量拖入聊天窗口或文件夹"
-                className={`h-8 px-3 rounded-full flex items-center gap-1 text-[12px] font-medium cursor-grab active:cursor-grabbing active:scale-[0.98] transition-all shrink-0 ${
+                className={`h-8 px-3 rounded-full flex items-center gap-1 text-[12px] font-medium cursor-grab active:cursor-grabbing active:scale-[0.98] transition-[background-color,transform] shrink-0 ${
                   isDark
                     ? 'bg-white/10 hover:bg-white/15 text-[#F5F5F7]'
                     : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
@@ -836,7 +907,7 @@ export const App: React.FC = () => {
                 type="button"
                 disabled={isPacking}
                 onClick={handlePackZip}
-                className="flex-1 h-8 px-3.5 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.985] disabled:opacity-50 text-white text-[12px] font-medium shadow-[0_1px_2px_rgba(0,122,255,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center gap-1.5 transition-all tabular-nums"
+                className="flex-1 h-8 px-3.5 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.985] disabled:opacity-50 text-white text-[12px] font-medium shadow-[0_1px_2px_rgba(0,122,255,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center gap-1.5 transition-[background-color,transform,opacity] tabular-nums"
               >
                 {isPacking ? (
                   <>

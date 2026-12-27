@@ -9,6 +9,8 @@ import {
   globalShortcut,
   ipcMain,
   Menu,
+  powerMonitor,
+  type Rectangle,
   screen,
   shell,
   Tray,
@@ -25,13 +27,20 @@ import { loadPreferences, savePreferences } from './store';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const WINDOW_WIDTH = 396;
-const WINDOW_HEIGHT = 596;
-const EDGE_TRIGGER_PX = 14;
+const WINDOW_WIDTH = 372;
+const WINDOW_HEIGHT = 588;
+const CARD_WIDTH = 332;
+const CARD_HEIGHT = 516;
+const CARD_EDGE_GAP = 14;
+const EDGE_TRIGGER_PX = 5;
+const EDGE_OUTER_SLOP_PX = 2;
+const EDGE_APPROACH_PX = 240;
+const EDGE_HOVER_DWELL_MS = 115;
 const EDGE_HANDLE_VERTICAL_PADDING = 60;
-const COLLAPSE_MARGIN_PX = 40;
-const AUTO_COLLAPSE_DELAY_MS = 550;
-const ACTIVE_POLL_MS = 75;
+const COLLAPSE_MARGIN_PX = 32;
+const AUTO_COLLAPSE_DELAY_MS = 520;
+const NEAR_POLL_MS = 60;
+const FAR_POLL_MS = 160;
 const IDLE_PINNED_POLL_MS = 260;
 
 // DropShelf is 100% local-first; bypass system HTTP proxies so 127.0.0.1 dev server never gets hijacked
@@ -41,7 +50,11 @@ app.commandLine.appendSwitch('proxy-bypass-list', '<-loopback>');
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let edgeTimer: NodeJS.Timeout | null = null;
-let currentPollIntervalMs = ACTIVE_POLL_MS;
+let currentPollIntervalMs = NEAR_POLL_MS;
+let isSystemSuspended = false;
+let isCursorNearEdgeZone = true;
+let cachedWindowBounds: Rectangle | null = null;
+let cachedWorkArea: Rectangle | null = null;
 
 let dockSide: DockSide = 'right';
 let isPinned = false;
@@ -52,7 +65,7 @@ let hasPointerEnteredSinceExpand = false;
 let wasCursorInsideWindow = false;
 let graceUntil = Date.now() + 3000;
 let outsideSince: number | null = null;
-let edgeHoverTicks = 0;
+let edgeHoverSince: number | null = null;
 
 function getCurrentState(): ShelfState {
   return {
@@ -82,21 +95,46 @@ function notifyMissingFiles(missingPaths: string[]) {
   }
 }
 
+function syncWindowMetrics() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  cachedWorkArea = screen.getPrimaryDisplay().workArea;
+  cachedWindowBounds = mainWindow.getBounds();
+}
+
 function positionWindowOnEdge() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const primary = screen.getPrimaryDisplay();
-  const { x, y, width, height } = primary.workArea;
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const { x, y, width, height } = workArea;
 
   const clampedHeight = Math.min(WINDOW_HEIGHT, height);
   const targetX = dockSide === 'right' ? x + width - WINDOW_WIDTH : x;
   const targetY = Math.max(y, Math.round(y + (height - clampedHeight) / 2));
 
-  mainWindow.setBounds({
+  const nextBounds: Rectangle = {
     x: targetX,
     y: targetY,
     width: WINDOW_WIDTH,
     height: clampedHeight,
-  });
+  };
+  mainWindow.setBounds(nextBounds);
+  cachedWorkArea = workArea;
+  cachedWindowBounds = nextBounds;
+}
+
+function getInteractiveCardBounds(windowBounds: Rectangle): Rectangle {
+  const cardHeight = Math.min(CARD_HEIGHT, windowBounds.height);
+  const cardY = windowBounds.y + Math.round((windowBounds.height - cardHeight) / 2);
+  const cardX =
+    dockSide === 'right'
+      ? windowBounds.x + windowBounds.width - CARD_EDGE_GAP - CARD_WIDTH
+      : windowBounds.x + CARD_EDGE_GAP;
+
+  return {
+    x: cardX,
+    y: cardY,
+    width: CARD_WIDTH,
+    height: cardHeight,
+  };
 }
 
 function setExpanded(
@@ -114,95 +152,155 @@ function setExpanded(
   if (isExpanded === nextExpanded) {
     if (nextExpanded) {
       mainWindow.setIgnoreMouseEvents(false);
-      mainWindow.showInactive();
+      if (!mainWindow.isVisible()) {
+        mainWindow.showInactive();
+      }
     }
     return;
   }
 
   isExpanded = nextExpanded;
   outsideSince = null;
+  edgeHoverSince = null;
 
   if (isExpanded) {
+    isCursorNearEdgeZone = true;
     hasPointerEnteredSinceExpand = !requireEnterToAutoHide;
     mainWindow.setIgnoreMouseEvents(false);
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.showInactive();
   } else {
     wasCursorInsideWindow = false;
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+    // Pure OS-level click-through without { forward: true } avoids Electron's continuous mouse-hook timer
+    mainWindow.setIgnoreMouseEvents(true);
   }
 
   broadcastState();
 }
 
 function runEdgeSensorTick() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (isSystemSuspended || !mainWindow || mainWindow.isDestroyed()) return;
 
+  if (!cachedWindowBounds || !cachedWorkArea) {
+    syncWindowMetrics();
+    if (!cachedWindowBounds || !cachedWorkArea) return;
+  }
+
+  const now = Date.now();
   const cursor = screen.getCursorScreenPoint();
-  const bounds = mainWindow.getBounds();
-  const workArea = screen.getPrimaryDisplay().workArea;
+  const bounds = cachedWindowBounds;
+  const workArea = cachedWorkArea;
+  const cardBounds = getInteractiveCardBounds(bounds);
 
-  const strictlyInsideWindow =
-    cursor.x >= bounds.x &&
-    cursor.x <= bounds.x + bounds.width &&
-    cursor.y >= bounds.y &&
-    cursor.y <= bounds.y + bounds.height;
+  const strictlyInsideCard =
+    cursor.x >= cardBounds.x &&
+    cursor.x <= cardBounds.x + cardBounds.width &&
+    cursor.y >= cardBounds.y &&
+    cursor.y <= cardBounds.y + cardBounds.height;
 
-  if (wasCursorInsideWindow && !strictlyInsideWindow) {
+  if (wasCursorInsideWindow && !strictlyInsideCard) {
     wasCursorInsideWindow = false;
     mainWindow.webContents.send('shelf:cursor-left');
-  } else if (strictlyInsideWindow) {
+  } else if (strictlyInsideCard) {
     wasCursorInsideWindow = true;
   }
 
   if (!isExpanded) {
+    const rightEdge = workArea.x + workArea.width;
+    const leftEdge = workArea.x;
+
+    const distFromEdge =
+      dockSide === 'right'
+        ? Math.abs(rightEdge - cursor.x)
+        : Math.abs(cursor.x - leftEdge);
+
+    const nextNearZone =
+      distFromEdge <= EDGE_APPROACH_PX &&
+      cursor.y >= bounds.y - 40 &&
+      cursor.y <= bounds.y + bounds.height + 40;
+
+    if (nextNearZone !== isCursorNearEdgeZone) {
+      isCursorNearEdgeZone = nextNearZone;
+      adjustSensorPollingRate();
+    }
+
     const inVerticalBand =
       cursor.y >= bounds.y + EDGE_HANDLE_VERTICAL_PADDING &&
       cursor.y <= bounds.y + bounds.height - EDGE_HANDLE_VERTICAL_PADDING;
 
+    // Bound outer side by EDGE_OUTER_SLOP_PX so adjacent secondary monitors never false-trigger
     const nearEdge =
       dockSide === 'right'
-        ? cursor.x >= workArea.x + workArea.width - EDGE_TRIGGER_PX
-        : cursor.x <= workArea.x + EDGE_TRIGGER_PX;
+        ? cursor.x >= rightEdge - EDGE_TRIGGER_PX && cursor.x <= rightEdge + EDGE_OUTER_SLOP_PX
+        : cursor.x >= leftEdge - EDGE_OUTER_SLOP_PX && cursor.x <= leftEdge + EDGE_TRIGGER_PX;
 
     if (inVerticalBand && nearEdge) {
-      edgeHoverTicks++;
-      if (edgeHoverTicks >= 1) {
-        edgeHoverTicks = 0;
+      if (edgeHoverSince === null) {
+        edgeHoverSince =
+          currentPollIntervalMs === FAR_POLL_MS ? now - 35 : now;
+        if (currentPollIntervalMs !== NEAR_POLL_MS) {
+          isCursorNearEdgeZone = true;
+          adjustSensorPollingRate();
+        }
+      } else if (now - edgeHoverSince >= EDGE_HOVER_DWELL_MS) {
+        edgeHoverSince = null;
         setExpanded(true, 1200, false);
       }
     } else {
-      edgeHoverTicks = 0;
+      edgeHoverSince = null;
     }
     return;
   }
 
-  if (strictlyInsideWindow) {
+  if (strictlyInsideCard) {
     hasPointerEnteredSinceExpand = true;
   }
 
-  if (isPinned || isModalOpen || !hasPointerEnteredSinceExpand || Date.now() < graceUntil) {
+  if (isPinned || isModalOpen || !hasPointerEnteredSinceExpand || now < graceUntil) {
     outsideSince = null;
     return;
   }
 
+  const minX =
+    dockSide === 'right'
+      ? cardBounds.x - COLLAPSE_MARGIN_PX
+      : workArea.x - EDGE_OUTER_SLOP_PX;
+  const maxX =
+    dockSide === 'right'
+      ? workArea.x + workArea.width + EDGE_OUTER_SLOP_PX
+      : cardBounds.x + cardBounds.width + COLLAPSE_MARGIN_PX;
+
   const insideWithMargin =
-    cursor.x >= bounds.x - COLLAPSE_MARGIN_PX &&
-    cursor.x <= bounds.x + bounds.width + COLLAPSE_MARGIN_PX &&
-    cursor.y >= bounds.y - COLLAPSE_MARGIN_PX &&
-    cursor.y <= bounds.y + bounds.height + COLLAPSE_MARGIN_PX;
+    cursor.x >= minX &&
+    cursor.x <= maxX &&
+    cursor.y >= cardBounds.y - COLLAPSE_MARGIN_PX &&
+    cursor.y <= cardBounds.y + cardBounds.height + COLLAPSE_MARGIN_PX;
 
   if (insideWithMargin) {
     outsideSince = null;
   } else if (outsideSince === null) {
-    outsideSince = Date.now();
-  } else if (Date.now() - outsideSince >= AUTO_COLLAPSE_DELAY_MS) {
+    outsideSince = now;
+  } else if (now - outsideSince >= AUTO_COLLAPSE_DELAY_MS) {
     setExpanded(false);
   }
 }
 
 function adjustSensorPollingRate() {
-  const desiredMs = isExpanded && isPinned ? IDLE_PINNED_POLL_MS : ACTIVE_POLL_MS;
+  if (isSystemSuspended) {
+    if (edgeTimer) {
+      clearInterval(edgeTimer);
+      edgeTimer = null;
+    }
+    return;
+  }
+
+  let desiredMs: number;
+  if (isExpanded) {
+    desiredMs = isPinned ? IDLE_PINNED_POLL_MS : NEAR_POLL_MS;
+  } else {
+    desiredMs = isCursorNearEdgeZone ? NEAR_POLL_MS : FAR_POLL_MS;
+  }
+
   if (edgeTimer && currentPollIntervalMs === desiredMs) return;
   currentPollIntervalMs = desiredMs;
   if (edgeTimer) clearInterval(edgeTimer);
@@ -531,6 +629,8 @@ function createWindow() {
 
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
   positionWindowOnEdge();
+  mainWindow.on('moved', syncWindowMetrics);
+  mainWindow.on('resized', syncWindowMetrics);
 
   mainWindow.webContents.session.setProxy({ mode: 'direct' }).then(() => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -569,6 +669,21 @@ if (!gotLock) {
     createWindow();
     setupTray();
     adjustSensorPollingRate();
+
+    const pauseSensor = () => {
+      isSystemSuspended = true;
+      edgeHoverSince = null;
+      adjustSensorPollingRate();
+    };
+    const resumeSensor = () => {
+      isSystemSuspended = false;
+      syncWindowMetrics();
+      adjustSensorPollingRate();
+    };
+    powerMonitor.on('suspend', pauseSensor);
+    powerMonitor.on('lock-screen', pauseSensor);
+    powerMonitor.on('resume', resumeSensor);
+    powerMonitor.on('unlock-screen', resumeSensor);
 
     // Asynchronously prune temporary archives older than 24h without delaying startup
     setTimeout(() => {

@@ -8,7 +8,7 @@ interface FileCardProps {
   item: ShelfItem;
   selected: boolean;
   isDark: boolean;
-  onToggleSelect: (id: string) => void;
+  onToggleSelect: (id: string, shiftKey: boolean) => void;
   onRemove: (id: string) => void;
   onDragStartItem: (e: React.DragEvent, item: ShelfItem) => void;
   onReveal: (path: string) => void;
@@ -46,10 +46,10 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
       <div
         draggable
         onDragStart={(e) => onDragStartItem(e, item)}
-        onClick={() => onToggleSelect(item.id)}
+        onClick={(e) => onToggleSelect(item.id, e.shiftKey)}
         onDoubleClick={() => onOpen(item.path)}
-        title={`${item.name}\n按住直接拖出 · 单击选择 · 双击打开`}
-        className={`apple-item-enter group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-all duration-150 apple-spring cursor-grab active:cursor-grabbing ${rowClasses}`}
+        title={`${item.name}\n按住直接拖出 · 单击选择 (Shift 连选) · 双击打开`}
+        className={`apple-item-enter group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-colors duration-150 cursor-grab active:cursor-grabbing ${rowClasses}`}
       >
         <AppleFileMiniature item={item} />
 
@@ -58,7 +58,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
             <span
               className={`text-[13px] font-medium leading-tight tracking-[-0.01em] truncate ${titleColor}`}
             >
-              {middleTruncate(item.name, 24)}
+              {middleTruncate(item.name, 28)}
             </span>
           </div>
 
@@ -87,8 +87,8 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
           </div>
         </div>
 
-        {/* Whisper-quiet hover circular actions */}
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 shrink-0">
+        {/* Whisper-quiet hover circular actions (collapsed at rest so filenames use full row width) */}
+        <div className="hidden group-hover:flex focus-within:flex items-center gap-0.5 shrink-0">
           {item.isZipResult && (
             <button
               type="button"
