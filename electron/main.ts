@@ -6,6 +6,7 @@ import {
   app,
   BrowserWindow,
   dialog,
+  type Display,
   globalShortcut,
   ipcMain,
   Menu,
@@ -15,13 +16,20 @@ import {
   shell,
   Tray,
 } from 'electron';
-import type { DockSide, FileActionResult, ShelfState } from '../src/types/shelf';
+import type {
+  ClipboardCopyResult,
+  DockSide,
+  FileActionResult,
+  ShelfState,
+} from '../src/types/shelf';
 import { createShelfIcon } from './iconHelper';
 import {
   cleanupStaleStagingArchives,
+  copyFilesToClipboard,
   getDragIconForPaths,
   inspectFilePaths,
   packPathsToZip,
+  pasteFromClipboard,
 } from './fileService';
 import { loadPreferences, savePreferences } from './store';
 
@@ -50,9 +58,11 @@ app.commandLine.appendSwitch('proxy-bypass-list', '<-loopback>');
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let edgeTimer: NodeJS.Timeout | null = null;
+let macDragCompleteTimer: NodeJS.Timeout | null = null;
 let currentPollIntervalMs = NEAR_POLL_MS;
 let isSystemSuspended = false;
 let isCursorNearEdgeZone = true;
+let activeDisplayId: number | null = null;
 let cachedWindowBounds: Rectangle | null = null;
 let cachedWorkArea: Rectangle | null = null;
 
@@ -95,15 +105,40 @@ function notifyMissingFiles(missingPaths: string[]) {
   }
 }
 
+function notifyDragOutCompleted(draggedPaths: string[]) {
+  if (draggedPaths.length === 0) return;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('shelf:drag-out-completed', draggedPaths);
+  }
+}
+
+function getActiveDisplay(preferCursor = false): Display {
+  if (preferCursor || activeDisplayId === null) {
+    const cursorDisp = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    activeDisplayId = cursorDisp.id;
+    return cursorDisp;
+  }
+
+  const matched = screen.getAllDisplays().find((d) => d.id === activeDisplayId);
+  if (matched) return matched;
+
+  const fallback =
+    screen.getDisplayNearestPoint(screen.getCursorScreenPoint()) ||
+    screen.getPrimaryDisplay();
+  activeDisplayId = fallback.id;
+  return fallback;
+}
+
 function syncWindowMetrics() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  cachedWorkArea = screen.getPrimaryDisplay().workArea;
+  cachedWorkArea = getActiveDisplay(false).workArea;
   cachedWindowBounds = mainWindow.getBounds();
 }
 
-function positionWindowOnEdge() {
+function positionWindowOnEdge(preferCursorDisplay = false) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const workArea = screen.getPrimaryDisplay().workArea;
+  const targetDisplay = getActiveDisplay(preferCursorDisplay);
+  const workArea = targetDisplay.workArea;
   const { x, y, width, height } = workArea;
 
   const clampedHeight = Math.min(WINDOW_HEIGHT, height);
@@ -119,6 +154,14 @@ function positionWindowOnEdge() {
   mainWindow.setBounds(nextBounds);
   cachedWorkArea = workArea;
   cachedWindowBounds = nextBounds;
+}
+
+function snapToCursorDisplayBeforeExpand() {
+  const cursorDisp = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  if (cursorDisp.id !== activeDisplayId) {
+    activeDisplayId = cursorDisp.id;
+    positionWindowOnEdge(false);
+  }
 }
 
 function getInteractiveCardBounds(windowBounds: Rectangle): Rectangle {
@@ -137,12 +180,24 @@ function getInteractiveCardBounds(windowBounds: Rectangle): Rectangle {
   };
 }
 
+function isPointInsideRect(pt: { x: number; y: number }, rect: Rectangle): boolean {
+  return (
+    pt.x >= rect.x &&
+    pt.x <= rect.x + rect.width &&
+    pt.y >= rect.y &&
+    pt.y <= rect.y + rect.height
+  );
+}
+
 function setExpanded(
   nextExpanded: boolean,
   withGraceMs = 0,
   requireEnterToAutoHide = false
 ) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (nextExpanded && !isExpanded) {
+    snapToCursorDisplayBeforeExpand();
+  }
   if (nextExpanded && withGraceMs > 0) {
     graceUntil = Math.max(graceUntil, Date.now() + withGraceMs);
   }
@@ -181,22 +236,28 @@ function setExpanded(
 function runEdgeSensorTick() {
   if (isSystemSuspended || !mainWindow || mainWindow.isDestroyed()) return;
 
+  const now = Date.now();
+  const cursor = screen.getCursorScreenPoint();
+
+  // While collapsed, seamlessly follow the monitor where the cursor is currently working
+  if (!isExpanded) {
+    const cursorDisp = screen.getDisplayNearestPoint(cursor);
+    if (cursorDisp.id !== activeDisplayId) {
+      activeDisplayId = cursorDisp.id;
+      positionWindowOnEdge(false);
+    }
+  }
+
   if (!cachedWindowBounds || !cachedWorkArea) {
     syncWindowMetrics();
     if (!cachedWindowBounds || !cachedWorkArea) return;
   }
 
-  const now = Date.now();
-  const cursor = screen.getCursorScreenPoint();
   const bounds = cachedWindowBounds;
   const workArea = cachedWorkArea;
   const cardBounds = getInteractiveCardBounds(bounds);
 
-  const strictlyInsideCard =
-    cursor.x >= cardBounds.x &&
-    cursor.x <= cardBounds.x + cardBounds.width &&
-    cursor.y >= cardBounds.y &&
-    cursor.y <= cardBounds.y + cardBounds.height;
+  const strictlyInsideCard = isPointInsideRect(cursor, cardBounds);
 
   if (wasCursorInsideWindow && !strictlyInsideCard) {
     wasCursorInsideWindow = false;
@@ -345,7 +406,7 @@ function updateTrayMenu() {
       click: () => {
         dockSide = 'right';
         persistCurrentPrefs();
-        positionWindowOnEdge();
+        positionWindowOnEdge(false);
         setExpanded(true, 3000);
         broadcastState();
       },
@@ -357,7 +418,7 @@ function updateTrayMenu() {
       click: () => {
         dockSide = 'left';
         persistCurrentPrefs();
-        positionWindowOnEdge();
+        positionWindowOnEdge(false);
         setExpanded(true, 3000);
         broadcastState();
       },
@@ -430,6 +491,18 @@ async function openPickerDialog(pickDirectories: boolean) {
   }
 }
 
+function buildSaveDialogFilters(defaultName: string): Electron.FileFilter[] {
+  const ext = path.extname(defaultName).toLowerCase();
+  if (ext === '.zip') return [{ name: 'ZIP 归档', extensions: ['zip'] }];
+  if (ext === '.png') return [{ name: 'PNG 图片', extensions: ['png'] }];
+  if (ext === '.txt') return [{ name: '文本文件', extensions: ['txt'] }];
+  if (ext.length > 1) {
+    const clean = ext.slice(1);
+    return [{ name: `${clean.toUpperCase()} 文件`, extensions: [clean] }];
+  }
+  return [{ name: '所有文件', extensions: ['*'] }];
+}
+
 function setupIpcHandlers() {
   ipcMain.handle('shelf:get-state', () => getCurrentState());
 
@@ -446,7 +519,7 @@ function setupIpcHandlers() {
   ipcMain.handle('shelf:set-dock-side', (_event, side: DockSide) => {
     dockSide = side === 'left' ? 'left' : 'right';
     persistCurrentPrefs();
-    positionWindowOnEdge();
+    positionWindowOnEdge(false);
     setExpanded(true, 2500);
     broadcastState();
     return getCurrentState();
@@ -475,6 +548,27 @@ function setupIpcHandlers() {
   ipcMain.handle('shelf:pick-files', () => openPickerDialog(false));
   ipcMain.handle('shelf:pick-folders', () => openPickerDialog(true));
 
+  ipcMain.handle('shelf:paste-clipboard', async () => {
+    graceUntil = Math.max(graceUntil, Date.now() + 2500);
+    return pasteFromClipboard();
+  });
+
+  ipcMain.handle(
+    'shelf:copy-files',
+    async (_event, paths: string[]): Promise<ClipboardCopyResult> => {
+      graceUntil = Math.max(graceUntil, Date.now() + 2000);
+      const res = await copyFilesToClipboard(paths);
+      if (res.missingPaths.length > 0) {
+        notifyMissingFiles(res.missingPaths);
+      }
+      return {
+        ok: res.ok,
+        count: res.count,
+        error: res.error,
+      };
+    }
+  );
+
   ipcMain.on('shelf:start-drag', (event, rawPaths: string[]) => {
     const requested = (Array.isArray(rawPaths) ? rawPaths : []).filter(Boolean);
     if (requested.length === 0) return;
@@ -495,6 +589,8 @@ function setupIpcHandlers() {
     if (existing.length === 0) return;
 
     graceUntil = Date.now() + 2500;
+    const dragStartMs = Date.now();
+
     try {
       const icon = getDragIconForPaths(existing);
       if (existing.length === 1) {
@@ -508,6 +604,36 @@ function setupIpcHandlers() {
           files: existing,
           icon,
         });
+      }
+
+      if (process.platform === 'win32') {
+        // On Windows, startDrag blocks inside Win32 DoDragDrop until drop or cancel
+        const elapsed = Date.now() - dragStartMs;
+        const dropCursor = screen.getCursorScreenPoint();
+        const cardRect = cachedWindowBounds
+          ? getInteractiveCardBounds(cachedWindowBounds)
+          : null;
+        const droppedOutsideCard =
+          !cardRect || !isPointInsideRect(dropCursor, cardRect);
+
+        if (droppedOutsideCard && elapsed >= 80) {
+          setTimeout(() => {
+            notifyDragOutCompleted(existing);
+          }, 180);
+        }
+      } else {
+        // On macOS, startDrag initiates an async Cocoa drag session
+        if (macDragCompleteTimer) clearTimeout(macDragCompleteTimer);
+        macDragCompleteTimer = setTimeout(() => {
+          macDragCompleteTimer = null;
+          const endCursor = screen.getCursorScreenPoint();
+          const cardRect = cachedWindowBounds
+            ? getInteractiveCardBounds(cachedWindowBounds)
+            : null;
+          if (!cardRect || !isPointInsideRect(endCursor, cardRect)) {
+            notifyDragOutCompleted(existing);
+          }
+        }, 900);
       }
     } catch {
       // Prevent uncaught Win32 OLE drag exceptions from crashing main process
@@ -535,15 +661,15 @@ function setupIpcHandlers() {
       }
       if (!sourcePath || !fsSync.existsSync(sourcePath)) {
         if (sourcePath) notifyMissingFiles([sourcePath]);
-        return { ok: false, missing: true, error: '原归档文件已不存在' };
+        return { ok: false, missing: true, error: '原临时文件已不存在' };
       }
 
       isModalOpen = true;
       try {
         const res = await dialog.showSaveDialog(mainWindow, {
-          title: '存储归档文件',
+          title: '存储文件',
           defaultPath: defaultName,
-          filters: [{ name: 'ZIP 归档', extensions: ['zip'] }],
+          filters: buildSaveDialogFilters(defaultName),
         });
         if (res.canceled || !res.filePath) return { ok: false };
         await fs.copyFile(sourcePath, res.filePath);
@@ -628,7 +754,7 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
-  positionWindowOnEdge();
+  positionWindowOnEdge(true);
   mainWindow.on('moved', syncWindowMetrics);
   mainWindow.on('resized', syncWindowMetrics);
 
@@ -645,7 +771,7 @@ function createWindow() {
     }
   });
 
-  const handleDisplayChange = () => positionWindowOnEdge();
+  const handleDisplayChange = () => positionWindowOnEdge(false);
   screen.on('display-metrics-changed', handleDisplayChange);
   screen.on('display-added', handleDisplayChange);
   screen.on('display-removed', handleDisplayChange);
@@ -685,7 +811,7 @@ if (!gotLock) {
     powerMonitor.on('resume', resumeSensor);
     powerMonitor.on('unlock-screen', resumeSensor);
 
-    // Asynchronously prune temporary archives older than 24h without delaying startup
+    // Asynchronously prune temporary artifacts older than 24h without delaying startup
     setTimeout(() => {
       cleanupStaleStagingArchives();
     }, 5000);
@@ -702,6 +828,7 @@ app.on('activate', () => {
 
 app.on('will-quit', () => {
   if (edgeTimer) clearInterval(edgeTimer);
+  if (macDragCompleteTimer) clearTimeout(macDragCompleteTimer);
   globalShortcut.unregisterAll();
 });
 

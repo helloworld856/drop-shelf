@@ -1,5 +1,7 @@
 export type DockSide = 'left' | 'right';
 
+export type TempArtifactKind = 'zip' | 'clipboard-image' | 'clipboard-text';
+
 export interface ShelfItem {
   id: string;
   name: string;
@@ -10,6 +12,7 @@ export interface ShelfItem {
   previewDataUrl?: string;
   addedAt: number;
   isZipResult?: boolean;
+  tempKind?: TempArtifactKind;
 }
 
 export interface ShelfState {
@@ -25,6 +28,19 @@ export interface FileActionResult {
   error?: string;
 }
 
+export interface ClipboardPasteResult {
+  ok: boolean;
+  items: ShelfItem[];
+  kind?: 'files' | 'image' | 'text' | 'empty';
+  error?: string;
+}
+
+export interface ClipboardCopyResult {
+  ok: boolean;
+  count: number;
+  error?: string;
+}
+
 export interface DropShelfAPI {
   getPathForFile: (file: File) => string;
   inspectFiles: (paths: string[]) => Promise<ShelfItem[]>;
@@ -32,6 +48,8 @@ export interface DropShelfAPI {
   pickFolders: () => Promise<ShelfItem[]>;
   startDrag: (paths: string[]) => void;
   packZip: (paths: string[], customName?: string) => Promise<ShelfItem>;
+  pasteClipboard: () => Promise<ClipboardPasteResult>;
+  copyFiles: (paths: string[]) => Promise<ClipboardCopyResult>;
   saveAs: (sourcePath: string, defaultName: string) => Promise<FileActionResult>;
   revealInFolder: (filePath: string) => Promise<FileActionResult>;
   openFile: (filePath: string) => Promise<FileActionResult>;
@@ -43,6 +61,7 @@ export interface DropShelfAPI {
   onStateChanged: (callback: (state: ShelfState) => void) => () => void;
   onCursorLeftWindow: (callback: () => void) => () => void;
   onFilesMissing: (callback: (missingPaths: string[]) => void) => () => void;
+  onDragOutCompleted: (callback: (draggedPaths: string[]) => void) => () => void;
 }
 
 declare global {

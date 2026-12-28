@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Ellipsis,
   Loader2,
   Moon,
@@ -20,6 +21,8 @@ import { formatBytes } from './utils/format';
 
 const STAGED_STORAGE_KEY = 'dropshelf-staged-paths';
 const THEME_STORAGE_KEY = 'dropshelf-theme';
+const CLEAR_AFTER_ZIP_KEY = 'dropshelf-clear-after-zip';
+const AUTO_REMOVE_DRAG_KEY = 'dropshelf-auto-remove-drag';
 
 interface ToastMessage {
   text: string;
@@ -33,6 +36,17 @@ function pathKey(p: string): string {
 function hasFilesPayload(e: React.DragEvent): boolean {
   const types = e.dataTransfer?.types;
   return Boolean(types && Array.from(types).includes('Files'));
+}
+
+function readBoolStorage(key: string, fallback = false): boolean {
+  try {
+    const val = localStorage.getItem(key);
+    if (val === '1' || val === 'true') return true;
+    if (val === '0' || val === 'false') return false;
+  } catch {
+    // Ignore storage read errors
+  }
+  return fallback;
 }
 
 export const App: React.FC = () => {
@@ -58,7 +72,12 @@ export const App: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isPacking, setIsPacking] = useState(false);
   const [customZipName, setCustomZipName] = useState('');
-  const [clearAfterZip, setClearAfterZip] = useState(false);
+  const [clearAfterZip, setClearAfterZip] = useState<boolean>(() =>
+    readBoolStorage(CLEAR_AFTER_ZIP_KEY, false)
+  );
+  const [autoRemoveOnDragOut, setAutoRemoveOnDragOut] = useState<boolean>(() =>
+    readBoolStorage(AUTO_REMOVE_DRAG_KEY, false)
+  );
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
@@ -66,6 +85,7 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isOutboundDragRef = useRef(false);
   const outboundTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isPastingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const lastSelectedIdRef = useRef<string | null>(null);
   const lastPersistedJsonRef = useRef<string | null>(null);
@@ -89,6 +109,7 @@ export const App: React.FC = () => {
     targetItemsForAction,
     isPinned: shelfState.isPinned,
     showMoreMenu,
+    autoRemoveOnDragOut,
   });
   latestRef.current = {
     items,
@@ -96,6 +117,7 @@ export const App: React.FC = () => {
     targetItemsForAction,
     isPinned: shelfState.isPinned,
     showMoreMenu,
+    autoRemoveOnDragOut,
   };
 
   const toggleTheme = () => {
@@ -103,6 +125,30 @@ export const App: React.FC = () => {
       const next = !prev;
       try {
         localStorage.setItem(THEME_STORAGE_KEY, next ? 'dark' : 'light');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleToggleClearAfterZip = () => {
+    setClearAfterZip((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(CLEAR_AFTER_ZIP_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const handleToggleAutoRemoveOnDrag = () => {
+    setAutoRemoveOnDragOut((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(AUTO_REMOVE_DRAG_KEY, next ? '1' : '0');
       } catch {
         // Ignore storage errors
       }
@@ -141,7 +187,95 @@ export const App: React.FC = () => {
     setIsDragOver(false);
   }, []);
 
-  // Sync window state, cursor-leave events, missing-file notifications, and rehydrate staged items
+  const mergeIncomingItems = useCallback(
+    (
+      incoming: ShelfItem[],
+      options?: { customToast?: string; notifyDuplicate?: boolean }
+    ): number => {
+      if (incoming.length === 0) return 0;
+      const existingIds = new Set(latestRef.current.items.map((i) => i.id));
+      const newUnique: ShelfItem[] = [];
+      for (const item of incoming) {
+        if (!existingIds.has(item.id)) {
+          existingIds.add(item.id);
+          newUnique.push(item);
+        }
+      }
+
+      if (newUnique.length > 0) {
+        setItems((prev) => {
+          const prevIds = new Set(prev.map((i) => i.id));
+          const filteredNew = newUnique.filter((i) => !prevIds.has(i.id));
+          return filteredNew.length > 0 ? [...filteredNew, ...prev] : prev;
+        });
+        showToast(options?.customToast || `已暂存 ${newUnique.length} 个项目`);
+        return newUnique.length;
+      }
+
+      if (options?.notifyDuplicate) {
+        showToast('该项目已在暂存架中');
+      }
+      return 0;
+    },
+    [showToast]
+  );
+
+  const handlePasteFromMain = useCallback(async () => {
+    if (!window.dropShelf || isPastingRef.current) return;
+    isPastingRef.current = true;
+    try {
+      const res = await window.dropShelf.pasteClipboard();
+      if (!res.ok || res.items.length === 0) {
+        showToast(res.error || '剪贴板中暂无可暂存内容', true);
+        return;
+      }
+      const label =
+        res.kind === 'image'
+          ? '已暂存剪贴板截图'
+          : res.kind === 'text'
+            ? '已暂存剪贴板文本'
+            : `已从剪贴板暂存 ${res.items.length} 个项目`;
+
+      mergeIncomingItems(res.items, {
+        customToast: label,
+        notifyDuplicate: true,
+      });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '读取剪贴板失败', true);
+    } finally {
+      isPastingRef.current = false;
+    }
+  }, [mergeIncomingItems, showToast]);
+
+  const handleCopyPaths = useCallback(
+    async (paths: string[]) => {
+      if (!window.dropShelf || paths.length === 0) return;
+      try {
+        const res = await window.dropShelf.copyFiles(paths);
+        if (res.ok && res.count > 0) {
+          showToast(
+            res.count === 1
+              ? '已复制到剪贴板，可直接粘贴发送'
+              : `已复制 ${res.count} 个项目到剪贴板`
+          );
+        } else if (res.error) {
+          showToast(res.error, true);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '复制失败', true);
+      }
+    },
+    [showToast]
+  );
+
+  const handleCopySingle = useCallback(
+    (filePath: string) => {
+      void handleCopyPaths([filePath]);
+    },
+    [handleCopyPaths]
+  );
+
+  // Sync window state, cursor-leave events, missing-file notifications, drag-out completion, and rehydrate staged items
   useEffect(() => {
     if (!window.dropShelf) return;
 
@@ -180,6 +314,32 @@ export const App: React.FC = () => {
       showToast('原文件已被移动或删除，已从暂存架移除', true);
     });
 
+    const unsubDragOutDone = window.dropShelf.onDragOutCompleted((draggedPaths) => {
+      clearOutboundDragLock();
+      if (!latestRef.current.autoRemoveOnDragOut || !draggedPaths?.length) return;
+
+      const draggedKeys = new Set(draggedPaths.map(pathKey));
+      const matchingIds = new Set(
+        latestRef.current.items
+          .filter((i) => draggedKeys.has(pathKey(i.path)))
+          .map((i) => i.id)
+      );
+
+      if (matchingIds.size === 0) return;
+
+      if (lastSelectedIdRef.current && matchingIds.has(lastSelectedIdRef.current)) {
+        lastSelectedIdRef.current = null;
+      }
+      setItems((prev) => prev.filter((i) => !matchingIds.has(i.id)));
+      setSelectedIds((sel) => {
+        if (sel.size === 0) return sel;
+        const next = new Set(sel);
+        matchingIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      showToast(`已拖出并移出 ${matchingIds.size} 项`);
+    });
+
     // Rehydrate saved paths from previous session (automatically pruning deleted files)
     (async () => {
       try {
@@ -213,6 +373,7 @@ export const App: React.FC = () => {
       unsubState();
       unsubCursorLeft();
       unsubMissing();
+      unsubDragOutDone();
       window.removeEventListener('dragend', handleWindowBlurOrDragEnd);
       window.removeEventListener('blur', handleWindowBlurOrDragEnd);
     };
@@ -244,12 +405,57 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('mousedown', handleOutside);
   }, [showMoreMenu]);
 
-  // Stable global keyboard listener: Cmd/Ctrl+A (Select All), Delete/Backspace (Remove), Escape (Dismiss/Collapse)
+  // Native DOM paste listener (fast-path for Explorer/Finder copied files, fallback to main clipboard for images/text)
+  useEffect(() => {
+    if (!window.dropShelf) return;
+
+    const handleWindowPaste = async (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      if (isPastingRef.current) return;
+
+      const fileList = Array.from(e.clipboardData?.files || []);
+      const nativePaths = fileList
+        .map((f) => window.dropShelf.getPathForFile(f))
+        .filter(Boolean);
+
+      if (nativePaths.length > 0) {
+        isPastingRef.current = true;
+        try {
+          const inspected = await window.dropShelf.inspectFiles(nativePaths);
+          mergeIncomingItems(inspected, {
+            customToast: `已从剪贴板暂存 ${inspected.length} 个项目`,
+            notifyDuplicate: true,
+          });
+        } finally {
+          isPastingRef.current = false;
+        }
+        return;
+      }
+
+      void handlePasteFromMain();
+    };
+
+    window.addEventListener('paste', handleWindowPaste);
+    return () => window.removeEventListener('paste', handleWindowPaste);
+  }, [handlePasteFromMain, mergeIncomingItems]);
+
+  // Stable global keyboard listener: Cmd/Ctrl+A (Select All), Cmd/Ctrl+C (Copy Files), Delete/Backspace (Remove), Escape (Dismiss/Collapse)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isInputFocused =
-        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        Boolean(target?.isContentEditable);
       const current = latestRef.current;
 
       if (e.key === 'Escape') {
@@ -267,10 +473,29 @@ export const App: React.FC = () => {
 
       if (isInputFocused) return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'a'
+      ) {
         if (current.items.length > 0) {
           e.preventDefault();
           setSelectedIds(new Set(current.items.map((i) => i.id)));
+        }
+        return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'c'
+      ) {
+        const hasTextSelection = Boolean(window.getSelection()?.toString());
+        if (!hasTextSelection && current.targetItemsForAction.length > 0) {
+          e.preventDefault();
+          void handleCopyPaths(current.targetItemsForAction.map((i) => i.path));
         }
         return;
       }
@@ -285,30 +510,7 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [clearOutboundDragLock, resetIncomingDragState]);
-
-  const mergeIncomingItems = useCallback(
-    (incoming: ShelfItem[]) => {
-      if (incoming.length === 0) return;
-      const existingIds = new Set(latestRef.current.items.map((i) => i.id));
-      const newUnique: ShelfItem[] = [];
-      for (const item of incoming) {
-        if (!existingIds.has(item.id)) {
-          existingIds.add(item.id);
-          newUnique.push(item);
-        }
-      }
-      if (newUnique.length > 0) {
-        setItems((prev) => {
-          const prevIds = new Set(prev.map((i) => i.id));
-          const filteredNew = newUnique.filter((i) => !prevIds.has(i.id));
-          return filteredNew.length > 0 ? [...filteredNew, ...prev] : prev;
-        });
-        showToast(`已暂存 ${newUnique.length} 个项目`);
-      }
-    },
-    [showToast]
-  );
+  }, [clearOutboundDragLock, handleCopyPaths, resetIncomingDragState]);
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (isOutboundDragRef.current || !hasFilesPayload(e)) return;
@@ -713,7 +915,7 @@ export const App: React.FC = () => {
         {/* Main Content Canvas */}
         <main className="flex-1 overflow-y-auto px-2.5 py-2 space-y-0.5">
           {items.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center px-7">
+            <div className="h-full flex flex-col items-center justify-center text-center px-6">
               <div
                 className={`w-16 h-16 rounded-[18px] flex items-center justify-center mb-4 border border-dashed transition-colors ${
                   isDark
@@ -736,14 +938,14 @@ export const App: React.FC = () => {
                   isDark ? 'text-[#98989D]' : 'text-[#86868B]'
                 }`}
               >
-                跨窗口收集零散文件，随时批量拖出，或一键归档为 ZIP 压缩包。
+                跨窗口收集零散文件与剪贴板截图，随时批量拖出，或一键归档为 ZIP。
               </p>
 
-              <div className="mt-5 flex items-center gap-2">
+              <div className="mt-5 flex items-center justify-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={handlePickFiles}
-                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-[background-color,transform] active:scale-[0.97] ${
+                  className={`px-3 py-1.5 rounded-full text-[12px] font-medium transition-[background-color,transform] active:scale-[0.97] ${
                     isDark
                       ? 'bg-white/10 hover:bg-white/15 text-white'
                       : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
@@ -754,13 +956,26 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={handlePickFolders}
-                  className={`px-3.5 py-1.5 rounded-full text-[12px] font-medium transition-[background-color,color,transform] active:scale-[0.97] ${
+                  className={`px-3 py-1.5 rounded-full text-[12px] font-medium transition-[background-color,color,transform] active:scale-[0.97] ${
                     isDark
                       ? 'bg-white/[0.06] hover:bg-white/12 text-[#98989D] hover:text-white'
                       : 'bg-black/[0.04] hover:bg-black/[0.08] text-[#6E6E73] hover:text-[#1D1D1F]'
                   }`}
                 >
                   选择文件夹…
+                </button>
+                <button
+                  type="button"
+                  title="粘贴剪贴板中的截图、文本或已复制文件 (Ctrl+V)"
+                  onClick={() => void handlePasteFromMain()}
+                  className={`px-3 py-1.5 rounded-full text-[12px] font-medium inline-flex items-center gap-1 transition-[background-color,color,transform] active:scale-[0.97] ${
+                    isDark
+                      ? 'bg-white/[0.06] hover:bg-white/12 text-[#98989D] hover:text-white'
+                      : 'bg-black/[0.04] hover:bg-black/[0.08] text-[#6E6E73] hover:text-[#1D1D1F]'
+                  }`}
+                >
+                  <ClipboardPaste className="w-3 h-3 stroke-[2]" />
+                  <span>粘贴</span>
                 </button>
               </div>
 
@@ -769,7 +984,7 @@ export const App: React.FC = () => {
                   isDark ? 'text-[#636366]' : 'text-[#AEAEB2]'
                 }`}
               >
-                快捷键 {shelfState.hotkey} 随时呼出
+                {shelfState.hotkey} 随时呼出 · Ctrl+V 粘贴截图与文本
               </span>
             </div>
           ) : (
@@ -782,6 +997,7 @@ export const App: React.FC = () => {
                 onToggleSelect={toggleSelect}
                 onRemove={removeItem}
                 onDragStartItem={handleNativeDragOut}
+                onCopy={handleCopySingle}
                 onReveal={handleReveal}
                 onOpen={handleOpen}
                 onSaveAs={handleSaveAs}
@@ -800,7 +1016,7 @@ export const App: React.FC = () => {
                   isDark
                     ? 'bg-[#2C2C2E]/96 border-white/12 text-[#F5F5F7]'
                     : 'bg-white/96 border-black/[0.08] text-[#1D1D1F]'
-                } backdrop-blur-xl space-y-2.5`}
+                } backdrop-blur-xl space-y-2`}
               >
                 <div>
                   <label
@@ -826,14 +1042,14 @@ export const App: React.FC = () => {
                   />
                 </div>
 
-                {/* iOS-style Toggle Switch */}
+                {/* iOS-style Toggle Switch: Clear after ZIP */}
                 <div className="flex items-center justify-between py-0.5">
                   <span className="text-[12px]">归档后收起原文件</span>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={clearAfterZip}
-                    onClick={() => setClearAfterZip(!clearAfterZip)}
+                    onClick={handleToggleClearAfterZip}
                     className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
                       clearAfterZip
                         ? 'bg-[#34C759]'
@@ -850,10 +1066,44 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
+                {/* iOS-style Toggle Switch: Auto-remove after Drag Out */}
+                <div className="flex items-center justify-between py-0.5">
+                  <span className="text-[12px]">拖出后自动移出暂存架</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoRemoveOnDragOut}
+                    onClick={handleToggleAutoRemoveOnDrag}
+                    className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
+                      autoRemoveOnDragOut
+                        ? 'bg-[#34C759]'
+                        : isDark
+                          ? 'bg-white/20'
+                          : 'bg-black/15'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                        autoRemoveOnDragOut ? 'translate-x-4' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <div
                   className={`pt-2 border-t ${dividerColor} flex items-center justify-between`}
                 >
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        void handlePasteFromMain();
+                      }}
+                      className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
+                    >
+                      粘贴
+                    </button>
                     <button
                       type="button"
                       onClick={() => {

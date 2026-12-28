@@ -15,6 +15,8 @@ const api: DropShelfAPI = {
   startDrag: (paths: string[]) => ipcRenderer.send('shelf:start-drag', paths),
   packZip: (paths: string[], customName?: string) =>
     ipcRenderer.invoke('shelf:pack-zip', paths, customName),
+  pasteClipboard: () => ipcRenderer.invoke('shelf:paste-clipboard'),
+  copyFiles: (paths: string[]) => ipcRenderer.invoke('shelf:copy-files', paths),
   saveAs: (sourcePath: string, defaultName: string) =>
     ipcRenderer.invoke('shelf:save-as', sourcePath, defaultName),
   revealInFolder: (filePath: string) => ipcRenderer.invoke('shelf:reveal-in-folder', filePath),
@@ -43,6 +45,13 @@ const api: DropShelfAPI = {
     ipcRenderer.on('shelf:files-missing', handler);
     return () => {
       ipcRenderer.removeListener('shelf:files-missing', handler);
+    };
+  },
+  onDragOutCompleted: (callback: (draggedPaths: string[]) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, paths: string[]) => callback(paths);
+    ipcRenderer.on('shelf:drag-out-completed', handler);
+    return () => {
+      ipcRenderer.removeListener('shelf:drag-out-completed', handler);
     };
   },
 };

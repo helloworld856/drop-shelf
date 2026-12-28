@@ -2,13 +2,23 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import archiver from 'archiver';
-import { app, nativeImage, type NativeImage } from 'electron';
-import type { ShelfItem } from '../src/types/shelf';
+import { app, clipboard, nativeImage, type NativeImage } from 'electron';
+import type {
+  ClipboardPasteResult,
+  ShelfItem,
+  TempArtifactKind,
+} from '../src/types/shelf';
 import { createShelfIcon } from './iconHelper';
+
+const execFileAsync = promisify(execFile);
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico']);
 const OPAQUE_PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.bmp']);
+const STAGED_TEMP_EXTS = new Set(['.zip', '.png', '.txt']);
 const ALREADY_COMPRESSED_EXTS = new Set([
   '.zip',
   '.7z',
@@ -39,7 +49,7 @@ const ALREADY_COMPRESSED_EXTS = new Set([
 ]);
 const WIN_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
-const STALE_TEMP_ZIP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const STALE_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const INSPECT_CONCURRENCY = 6;
 const STAT_BATCH_SIZE = 32;
 const THUMB_SIZE = 96;
@@ -51,6 +61,7 @@ let cachedMultiDragIcon: NativeImage | null = null;
 
 const previewCache = new Map<string, string>();
 const protectedStagingKeys = new Set<string>();
+const clipboardContentToPath = new Map<string, string>();
 
 export function normalizePathKey(filePath: string): string {
   const resolved = path.resolve(filePath);
@@ -83,6 +94,61 @@ function isInsideStagingDir(canonicalPath: string): boolean {
   const targetKey = normalizePathKey(canonicalPath);
   const prefix = stagingKey.endsWith(path.sep) ? stagingKey : `${stagingKey}${path.sep}`;
   return targetKey.startsWith(prefix);
+}
+
+function detectTempArtifactKind(
+  canonicalPath: string,
+  ext: string
+): TempArtifactKind | undefined {
+  if (!STAGED_TEMP_EXTS.has(ext) || !isInsideStagingDir(canonicalPath)) {
+    return undefined;
+  }
+  if (ext === '.zip') return 'zip';
+  if (ext === '.png') return 'clipboard-image';
+  if (ext === '.txt') return 'clipboard-text';
+  return undefined;
+}
+
+function formatTimestamp(date = new Date()): string {
+  return [
+    date.getFullYear(),
+    String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0'),
+    '-',
+    String(date.getHours()).padStart(2, '0'),
+    String(date.getMinutes()).padStart(2, '0'),
+    String(date.getSeconds()).padStart(2, '0'),
+  ].join('');
+}
+
+function sanitizeFileBaseName(rawName: string, stripExt?: string): string {
+  let cleaned = rawName
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/[. ]+$/g, '');
+
+  if (stripExt && cleaned.toLowerCase().endsWith(stripExt.toLowerCase())) {
+    cleaned = cleaned.slice(0, -stripExt.length).replace(/[. ]+$/g, '');
+  }
+  if (WIN_RESERVED_NAMES.test(cleaned)) {
+    cleaned = `_${cleaned}`;
+  }
+  return cleaned;
+}
+
+function allocateUniqueStagingPath(
+  stagingDir: string,
+  baseName: string,
+  extWithDot: string
+): string {
+  let candidate = path.join(stagingDir, `${baseName}${extWithDot}`);
+  let counter = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(stagingDir, `${baseName}-${counter}${extWithDot}`);
+    counter++;
+  }
+  return candidate;
 }
 
 function cropAndResizeSquare(img: NativeImage, targetSize: number): NativeImage {
@@ -226,8 +292,8 @@ async function inspectSinglePath(rawPath: string): Promise<ShelfItem | null> {
     const ext = isDirectory ? '' : path.extname(canonical).toLowerCase();
     const stableKey = normalizePathKey(canonical);
 
-    const isStagedTempArchive = !isDirectory && ext === '.zip' && isInsideStagingDir(canonical);
-    if (isStagedTempArchive) {
+    const tempKind = !isDirectory ? detectTempArtifactKind(canonical, ext) : undefined;
+    if (tempKind) {
       protectedStagingKeys.add(stableKey);
       const now = new Date();
       fsp.utimes(canonical, now, now).catch(() => {});
@@ -252,7 +318,8 @@ async function inspectSinglePath(rawPath: string): Promise<ShelfItem | null> {
       ext,
       previewDataUrl,
       addedAt: Date.now(),
-      ...(isStagedTempArchive ? { isZipResult: true } : {}),
+      ...(tempKind === 'zip' ? { isZipResult: true } : {}),
+      ...(tempKind ? { tempKind } : {}),
     };
   } catch {
     return null;
@@ -322,18 +389,20 @@ export function getDragIconForPaths(filePaths: string[]): NativeImage {
 }
 
 /**
- * Cleans up temporary ZIP archives older than 24 hours from %TEMP%/DropShelf,
- * skipping any archive currently staged on the user's shelf.
+ * Cleans up temporary artifacts (.zip, .png, .txt) older than 24 hours from %TEMP%/DropShelf,
+ * skipping any artifact currently staged on the user's shelf.
  */
 export async function cleanupStaleStagingArchives(): Promise<void> {
   try {
     const dir = getStagingDirPath();
     if (!fs.existsSync(dir)) return;
     const entries = await fsp.readdir(dir, { withFileTypes: true });
-    const cutoff = Date.now() - STALE_TEMP_ZIP_MAX_AGE_MS;
+    const cutoff = Date.now() - STALE_TEMP_MAX_AGE_MS;
 
     for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.zip')) continue;
+      if (!entry.isFile()) continue;
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!STAGED_TEMP_EXTS.has(ext)) continue;
       const fullPath = path.join(dir, entry.name);
       if (protectedStagingKeys.has(normalizePathKey(fullPath))) continue;
       try {
@@ -347,6 +416,315 @@ export async function cleanupStaleStagingArchives(): Promise<void> {
     }
   } catch {
     // Ignore temp cleanup errors
+  }
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&');
+}
+
+function encodeXmlEntities(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+async function readClipboardFilePaths(): Promise<string[]> {
+  const formats = clipboard.availableFormats();
+
+  if (process.platform === 'darwin') {
+    try {
+      const plistBuf = clipboard.readBuffer('NSFilenamesPboardType');
+      if (plistBuf && plistBuf.length > 0) {
+        const xml = plistBuf.toString('utf8');
+        const matches = Array.from(xml.matchAll(/<string>([^<]+)<\/string>/g));
+        const extracted = matches
+          .map((m) => decodeXmlEntities(m[1]).trim())
+          .filter((p) => p && fs.existsSync(p));
+        if (extracted.length > 0) return extracted;
+      }
+    } catch {
+      // Fallback to public.file-url below
+    }
+
+    try {
+      const rawUrl = clipboard.read('public.file-url').trim();
+      if (rawUrl.startsWith('file://')) {
+        const p = fileURLToPath(rawUrl);
+        if (fs.existsSync(p)) return [p];
+      }
+    } catch {
+      // Ignore malformed file URL
+    }
+  }
+
+  if (process.platform === 'win32' && formats.includes('text/uri-list')) {
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-STA',
+          '-Command',
+          'Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [System.Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { $_ }',
+        ],
+        { timeout: 3000, windowsHide: true }
+      );
+      const paths = stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((p) => p && fs.existsSync(p));
+      if (paths.length > 0) return paths;
+    } catch {
+      // Fallback to FileNameW buffer below
+    }
+
+    try {
+      const fnBuf = clipboard.readBuffer('FileNameW');
+      if (fnBuf && fnBuf.length >= 2) {
+        const decoded = fnBuf.toString('utf16le').split('\0')[0]?.trim();
+        if (decoded && fs.existsSync(decoded)) return [decoded];
+      }
+    } catch {
+      // Ignore buffer read errors
+    }
+  }
+
+  return [];
+}
+
+function tryParseCopiedTextAsPaths(trimmedText: string): string[] {
+  const lines = trimmedText
+    .split(/\r?\n/)
+    .map((line) => line.trim().replace(/^["']|["']$/g, '').trim())
+    .filter(Boolean);
+
+  if (lines.length === 0 || lines.length > 30) return [];
+
+  const resolvedPaths: string[] = [];
+  for (const candidate of lines) {
+    if (candidate.startsWith('file://')) {
+      try {
+        const p = fileURLToPath(candidate);
+        if (fs.existsSync(p)) {
+          resolvedPaths.push(p);
+          continue;
+        }
+      } catch {
+        return [];
+      }
+    }
+    if (path.isAbsolute(candidate) && fs.existsSync(candidate)) {
+      resolvedPaths.push(candidate);
+    } else {
+      return [];
+    }
+  }
+  return resolvedPaths;
+}
+
+export async function pasteFromClipboard(): Promise<ClipboardPasteResult> {
+  // 1. Copied files / folders from Explorer or Finder
+  const filePaths = await readClipboardFilePaths();
+  if (filePaths.length > 0) {
+    const items = await inspectFilePaths(filePaths);
+    if (items.length > 0) {
+      return { ok: true, items, kind: 'files' };
+    }
+  }
+
+  // 2. Screenshot / bitmap image on clipboard -> lossless PNG in staging directory
+  try {
+    const img = clipboard.readImage();
+    if (!img.isEmpty()) {
+      const pngBuf = img.toPNG();
+      if (pngBuf.length > 0) {
+        const digest = crypto.createHash('md5').update(pngBuf).digest('hex').slice(0, 12);
+        const contentKey = `img:${digest}`;
+        let targetPath = clipboardContentToPath.get(contentKey);
+
+        if (!targetPath || !fs.existsSync(targetPath)) {
+          const stagingDir = ensureStagingDir();
+          targetPath = allocateUniqueStagingPath(
+            stagingDir,
+            `截图-${formatTimestamp()}`,
+            '.png'
+          );
+          await fsp.writeFile(targetPath, pngBuf);
+          clipboardContentToPath.set(contentKey, targetPath);
+        }
+
+        protectedStagingKeys.add(normalizePathKey(targetPath));
+        const [item] = await inspectFilePaths([targetPath]);
+        if (item) {
+          return {
+            ok: true,
+            items: [{ ...item, tempKind: 'clipboard-image' }],
+            kind: 'image',
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall through to text check
+  }
+
+  // 3. Text / code snippet (or copied "Copy as Path" file paths)
+  const rawText = clipboard.readText();
+  const trimmed = rawText.trim();
+  if (trimmed.length > 0) {
+    const copiedPaths = tryParseCopiedTextAsPaths(trimmed);
+    if (copiedPaths.length > 0) {
+      const items = await inspectFilePaths(copiedPaths);
+      if (items.length > 0) {
+        return { ok: true, items, kind: 'files' };
+      }
+    }
+
+    const textBuf = Buffer.from(rawText, 'utf8');
+    const digest = crypto.createHash('md5').update(textBuf).digest('hex').slice(0, 12);
+    const contentKey = `txt:${digest}`;
+    let targetPath = clipboardContentToPath.get(contentKey);
+
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      const stagingDir = ensureStagingDir();
+      const firstLine =
+        trimmed
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) || '';
+      const rawPrefix = Array.from(firstLine).slice(0, 14).join('');
+      const slug = sanitizeFileBaseName(rawPrefix);
+      const baseName = slug ? `便签-${slug}` : `便签-${formatTimestamp()}`;
+
+      targetPath = allocateUniqueStagingPath(stagingDir, baseName, '.txt');
+      await fsp.writeFile(targetPath, textBuf);
+      clipboardContentToPath.set(contentKey, targetPath);
+    }
+
+    protectedStagingKeys.add(normalizePathKey(targetPath));
+    const [item] = await inspectFilePaths([targetPath]);
+    if (item) {
+      return {
+        ok: true,
+        items: [{ ...item, tempKind: 'clipboard-text' }],
+        kind: 'text',
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    items: [],
+    kind: 'empty',
+    error: '剪贴板为空，暂无可放入的文件、截图或文本',
+  };
+}
+
+export async function copyFilesToClipboard(rawPaths: string[]): Promise<{
+  ok: boolean;
+  count: number;
+  missingPaths: string[];
+  error?: string;
+}> {
+  const requested = (Array.isArray(rawPaths) ? rawPaths : []).filter(Boolean);
+  if (requested.length === 0) {
+    return { ok: false, count: 0, missingPaths: [], error: '未选择任何文件' };
+  }
+
+  const existing: string[] = [];
+  const missingPaths: string[] = [];
+  const seen = new Set<string>();
+
+  for (const p of requested) {
+    if (!fs.existsSync(p)) {
+      missingPaths.push(p);
+      continue;
+    }
+    const canonical = resolveCanonicalPath(p);
+    const key = normalizePathKey(canonical);
+    if (!seen.has(key)) {
+      seen.add(key);
+      existing.push(canonical);
+    }
+  }
+
+  if (existing.length === 0) {
+    return {
+      ok: false,
+      count: 0,
+      missingPaths,
+      error: '原文件已被移动或删除',
+    };
+  }
+
+  try {
+    const clipInternal = clipboard as Electron.Clipboard & {
+      _writeFilesForTesting?: (files: string[]) => void;
+    };
+
+    if (typeof clipInternal._writeFilesForTesting === 'function') {
+      clipInternal._writeFilesForTesting(existing);
+      return { ok: true, count: existing.length, missingPaths };
+    }
+
+    if (process.platform === 'darwin') {
+      const plistItems = existing
+        .map((p) => `  <string>${encodeXmlEntities(p)}</string>`)
+        .join('\n');
+      const plist = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0">',
+        '<array>',
+        plistItems,
+        '</array>',
+        '</plist>',
+      ].join('\n');
+      clipboard.writeBuffer('NSFilenamesPboardType', Buffer.from(plist, 'utf8'));
+      return { ok: true, count: existing.length, missingPaths };
+    }
+
+    if (process.platform === 'win32') {
+      await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-STA',
+          '-Command',
+          'Add-Type -AssemblyName System.Windows.Forms; $list = New-Object System.Collections.Specialized.StringCollection; (ConvertFrom-Json $env:DROPSHELF_CLIP_PATHS) | ForEach-Object { [void]$list.Add($_) }; [System.Windows.Forms.Clipboard]::SetFileDropList($list)',
+        ],
+        {
+          timeout: 3000,
+          windowsHide: true,
+          env: {
+            ...process.env,
+            DROPSHELF_CLIP_PATHS: JSON.stringify(existing),
+          },
+        }
+      );
+      return { ok: true, count: existing.length, missingPaths };
+    }
+
+    clipboard.writeText(existing.join('\n'));
+    return { ok: true, count: existing.length, missingPaths };
+  } catch (err) {
+    return {
+      ok: false,
+      count: 0,
+      missingPaths,
+      error: err instanceof Error ? err.message : '写入系统剪贴板失败',
+    };
   }
 }
 
@@ -365,21 +743,6 @@ function deduplicateEntryName(baseName: string, usedNames: Set<string>): string 
   const candidate = `${stem} (${counter})${ext}`;
   usedNames.add(candidate.toLowerCase());
   return candidate;
-}
-
-function sanitizeArchiveBaseName(rawName: string): string {
-  let cleaned = rawName
-    .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
-    .replace(/[. ]+$/g, '');
-
-  if (cleaned.toLowerCase().endsWith('.zip')) {
-    cleaned = cleaned.slice(0, -4).replace(/[. ]+$/g, '');
-  }
-  if (WIN_RESERVED_NAMES.test(cleaned)) {
-    cleaned = `_${cleaned}`;
-  }
-  return cleaned;
 }
 
 export async function packPathsToZip(
@@ -411,25 +774,16 @@ export async function packPathsToZip(
   }
 
   const stagingDir = ensureStagingDir();
-  const now = new Date();
-  const timestamp = [
-    now.getFullYear(),
-    String(now.getMonth() + 1).padStart(2, '0'),
-    String(now.getDate()).padStart(2, '0'),
-    '-',
-    String(now.getHours()).padStart(2, '0'),
-    String(now.getMinutes()).padStart(2, '0'),
-    String(now.getSeconds()).padStart(2, '0'),
-  ].join('');
+  const timestamp = formatTimestamp();
 
-  let cleanBase = sanitizeArchiveBaseName(customName || '');
+  let cleanBase = sanitizeFileBaseName(customName || '', '.zip');
   if (!cleanBase) {
     if (existingInputs.length === 1) {
       const single = existingInputs[0];
       const rawBase = single.isDirectory
         ? path.basename(single.path)
         : path.basename(single.path, path.extname(single.path)) || path.basename(single.path);
-      cleanBase = sanitizeArchiveBaseName(`${rawBase}-归档`) || `DropShelf-${timestamp}`;
+      cleanBase = sanitizeFileBaseName(`${rawBase}-归档`, '.zip') || `DropShelf-${timestamp}`;
     } else {
       cleanBase = `DropShelf-${timestamp}`;
     }
@@ -526,5 +880,6 @@ export async function packPathsToZip(
   return {
     ...zipItem,
     isZipResult: true,
+    tempKind: 'zip',
   };
 }

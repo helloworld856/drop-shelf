@@ -1,5 +1,5 @@
 import React from 'react';
-import { ArrowDownToLine, FolderSearch, X } from 'lucide-react';
+import { ArrowDownToLine, Copy, FolderSearch, X } from 'lucide-react';
 import type { ShelfItem } from '../types/shelf';
 import { formatBytes, middleTruncate } from '../utils/format';
 import { AppleFileMiniature } from './AppleIcons';
@@ -11,9 +11,17 @@ interface FileCardProps {
   onToggleSelect: (id: string, shiftKey: boolean) => void;
   onRemove: (id: string) => void;
   onDragStartItem: (e: React.DragEvent, item: ShelfItem) => void;
+  onCopy: (path: string) => void;
   onReveal: (path: string) => void;
   onOpen: (path: string) => void;
   onSaveAs: (item: ShelfItem) => void;
+}
+
+function getTempBadgeText(item: ShelfItem): string | null {
+  if (item.tempKind === 'clipboard-image') return '剪贴板截图';
+  if (item.tempKind === 'clipboard-text') return '剪贴板文本';
+  if (item.isZipResult || item.tempKind === 'zip') return '新归档，可拖出';
+  return null;
 }
 
 export const FileCard: React.FC<FileCardProps> = React.memo(
@@ -24,6 +32,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     onToggleSelect,
     onRemove,
     onDragStartItem,
+    onCopy,
     onReveal,
     onOpen,
     onSaveAs,
@@ -42,13 +51,16 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
       ? 'text-[#98989D] hover:text-white hover:bg-white/12'
       : 'text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.07]';
 
+    const tempBadge = getTempBadgeText(item);
+    const isTempArtifact = Boolean(item.isZipResult || item.tempKind);
+
     return (
       <div
         draggable
         onDragStart={(e) => onDragStartItem(e, item)}
         onClick={(e) => onToggleSelect(item.id, e.shiftKey)}
         onDoubleClick={() => onOpen(item.path)}
-        title={`${item.name}\n按住直接拖出 · 单击选择 (Shift 连选) · 双击打开`}
+        title={`${item.name}\n按住直接拖出 · 单击选择 (Shift 连选) · 双击打开 · Ctrl+C 复制`}
         className={`apple-item-enter group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-colors duration-150 cursor-grab active:cursor-grabbing ${rowClasses}`}
       >
         <AppleFileMiniature item={item} />
@@ -70,7 +82,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
                 ? `文件夹 · ${formatBytes(item.size)}`
                 : formatBytes(item.size)}
             </span>
-            {item.isZipResult && (
+            {tempBadge && (
               <>
                 <span>·</span>
                 <span
@@ -80,7 +92,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
                       : 'text-[#007AFF] font-medium'
                   }
                 >
-                  新归档，可拖出
+                  {tempBadge}
                 </span>
               </>
             )}
@@ -89,7 +101,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
 
         {/* Whisper-quiet hover circular actions (collapsed at rest so filenames use full row width) */}
         <div className="hidden group-hover:flex focus-within:flex items-center gap-0.5 shrink-0">
-          {item.isZipResult && (
+          {isTempArtifact && (
             <button
               type="button"
               title="存储到…"
@@ -102,6 +114,17 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
               <ArrowDownToLine className="w-3.5 h-3.5 stroke-[2]" />
             </button>
           )}
+          <button
+            type="button"
+            title="复制到剪贴板 (Ctrl+C)"
+            onClick={(e) => {
+              e.stopPropagation();
+              onCopy(item.path);
+            }}
+            className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${actionBtnClasses}`}
+          >
+            <Copy className="w-3.5 h-3.5 stroke-[1.9]" />
+          </button>
           <button
             type="button"
             title="在文件夹中显示"
