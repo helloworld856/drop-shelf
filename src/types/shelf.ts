@@ -48,6 +48,7 @@ export interface DropShelfAPI {
   pickFolders: () => Promise<ShelfItem[]>;
   startDrag: (paths: string[]) => void;
   packZip: (paths: string[], customName?: string) => Promise<ShelfItem>;
+  triggerPaste: () => void;
   pasteClipboard: () => Promise<ClipboardPasteResult>;
   copyFiles: (paths: string[]) => Promise<ClipboardCopyResult>;
   saveAs: (sourcePath: string, defaultName: string) => Promise<FileActionResult>;

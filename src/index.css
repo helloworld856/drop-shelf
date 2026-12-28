@@ -69,6 +69,12 @@ body,
   animation: appleFadeIn 0.22s cubic-bezier(0.32, 0.72, 0, 1) both;
 }
 
+/* Native browser viewport virtualization for large 100+ file lists */
+.shelf-row-virtual {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .apple-item-enter {
     animation: none;

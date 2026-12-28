@@ -1,5 +1,14 @@
-import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import type { DockSide, DropShelfAPI, ShelfState } from '../src/types/shelf';
+
+// Automatically purge Blink's decoded image/font/resource cache when main process signals idle sleep
+ipcRenderer.on('shelf:trim-memory', () => {
+  try {
+    webFrame.clearCache();
+  } catch {
+    // Ignore cache clear errors
+  }
+});
 
 const api: DropShelfAPI = {
   getPathForFile: (file: File) => {
@@ -15,6 +24,7 @@ const api: DropShelfAPI = {
   startDrag: (paths: string[]) => ipcRenderer.send('shelf:start-drag', paths),
   packZip: (paths: string[], customName?: string) =>
     ipcRenderer.invoke('shelf:pack-zip', paths, customName),
+  triggerPaste: () => ipcRenderer.send('shelf:trigger-paste'),
   pasteClipboard: () => ipcRenderer.invoke('shelf:paste-clipboard'),
   copyFiles: (paths: string[]) => ipcRenderer.invoke('shelf:copy-files', paths),
   saveAs: (sourcePath: string, defaultName: string) =>

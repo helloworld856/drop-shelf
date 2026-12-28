@@ -8,6 +8,7 @@ interface FileCardProps {
   item: ShelfItem;
   selected: boolean;
   isDark: boolean;
+  animateEntrance?: boolean;
   onToggleSelect: (id: string, shiftKey: boolean) => void;
   onRemove: (id: string) => void;
   onDragStartItem: (e: React.DragEvent, item: ShelfItem) => void;
@@ -29,6 +30,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     item,
     selected,
     isDark,
+    animateEntrance = true,
     onToggleSelect,
     onRemove,
     onDragStartItem,
@@ -61,7 +63,9 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
         onClick={(e) => onToggleSelect(item.id, e.shiftKey)}
         onDoubleClick={() => onOpen(item.path)}
         title={`${item.name}\n按住直接拖出 · 单击选择 (Shift 连选) · 双击打开 · Ctrl+C 复制`}
-        className={`apple-item-enter group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-colors duration-150 cursor-grab active:cursor-grabbing ${rowClasses}`}
+        className={`shelf-row-virtual ${
+          animateEntrance ? 'apple-item-enter' : ''
+        } group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-colors duration-150 cursor-grab active:cursor-grabbing ${rowClasses}`}
       >
         <AppleFileMiniature item={item} />
 
@@ -99,7 +103,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
           </div>
         </div>
 
-        {/* Whisper-quiet hover circular actions (collapsed at rest so filenames use full row width) */}
+        {/* Whisper-quiet hover circular actions */}
         <div className="hidden group-hover:flex focus-within:flex items-center gap-0.5 shrink-0">
           {isTempArtifact && (
             <button

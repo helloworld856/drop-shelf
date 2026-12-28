@@ -43,19 +43,21 @@ export const AppleFileMiniature: React.FC<{ item: ShelfItem }> = React.memo(({ i
           src={item.previewDataUrl}
           alt={item.name}
           draggable={false}
+          decoding="async"
+          loading="lazy"
           className="w-full h-full rounded-[7px] object-cover block"
         />
       </div>
     );
   }
 
-  // 2. macOS Iconic Satin Sky-Blue Folder
+  // 2. macOS Iconic Satin Sky-Blue Folder (baked vector ground shadow, zero Skia CSS filter passes)
   if (item.isDirectory) {
     const backGradId = `macFolderBack-${uid}`;
     const frontGradId = `macFolderFront-${uid}`;
     return (
       <div className="w-10 h-10 flex items-center justify-center shrink-0">
-        <svg viewBox="0 0 40 40" className="w-9 h-9 drop-shadow-[0_1.5px_2.5px_rgba(0,112,224,0.22)]">
+        <svg viewBox="0 0 40 40" className="w-9 h-9">
           <defs>
             <linearGradient id={backGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#66CCFF" />
@@ -66,6 +68,7 @@ export const AppleFileMiniature: React.FC<{ item: ShelfItem }> = React.memo(({ i
               <stop offset="100%" stopColor="#35A4F8" />
             </linearGradient>
           </defs>
+          <rect x="4.5" y="14.5" width="31" height="19.8" rx="4" fill="rgba(0,90,190,0.18)" />
           <path
             d="M4 10.5C4 8.567 5.567 7 7.5 7H14.8C15.78 7 16.71 7.41 17.37 8.13L18.9 9.8H32.5C34.433 9.8 36 11.367 36 13.3V29.5C36 31.433 34.433 33 32.5 33H7.5C5.567 33 4 31.433 4 29.5V10.5Z"
             fill={`url(#${backGradId})`}
@@ -96,13 +99,14 @@ export const AppleFileMiniature: React.FC<{ item: ShelfItem }> = React.memo(({ i
     const zipGradId = `macDocSheet-${uid}`;
     return (
       <div className="w-10 h-10 flex items-center justify-center shrink-0">
-        <svg viewBox="0 0 40 40" className="w-9 h-9 drop-shadow-[0_1.5px_3px_rgba(0,0,0,0.14)]">
+        <svg viewBox="0 0 40 40" className="w-9 h-9">
           <defs>
             <linearGradient id={zipGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#FFFFFF" />
               <stop offset="100%" stopColor="#ECECF0" />
             </linearGradient>
           </defs>
+          <rect x="8.2" y="6" width="23.6" height="31.3" rx="2.6" fill="rgba(0,0,0,0.10)" />
           <path
             d="M8 6.5C8 5.12 9.12 4 10.5 4H24.2L32 11.8V33.5C32 34.88 30.88 36 29.5 36H10.5C9.12 36 8 34.88 8 33.5V6.5Z"
             fill={`url(#${zipGradId})`}
@@ -141,13 +145,14 @@ export const AppleFileMiniature: React.FC<{ item: ShelfItem }> = React.memo(({ i
   const { label, accent } = getBadgeLabel(item.ext);
   return (
     <div className="w-10 h-10 flex items-center justify-center shrink-0">
-      <svg viewBox="0 0 40 40" className="w-9 h-9 drop-shadow-[0_1.5px_3px_rgba(0,0,0,0.13)]">
+      <svg viewBox="0 0 40 40" className="w-9 h-9">
         <defs>
           <linearGradient id={paperGradId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor="#FFFFFF" />
             <stop offset="100%" stopColor="#EFEFF4" />
           </linearGradient>
         </defs>
+        <rect x="8.2" y="6" width="23.6" height="31.3" rx="2.6" fill="rgba(0,0,0,0.10)" />
         <path
           d="M8 6.5C8 5.12 9.12 4 10.5 4H24.2L32 11.8V33.5C32 34.88 30.88 36 29.5 36H10.5C9.12 36 8 34.88 8 33.5V6.5Z"
           fill={`url(#${paperGradId})`}
