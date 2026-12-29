@@ -1,6 +1,31 @@
 export type DockSide = 'left' | 'right';
 
-export type TempArtifactKind = 'zip' | 'clipboard-image' | 'clipboard-text';
+export type TempArtifactKind =
+  | 'zip'
+  | 'clipboard-image'
+  | 'clipboard-text'
+  | 'converted-image'
+  | 'merged-pdf'
+  | 'renamed-copy';
+
+export type ImageOutputFormat = 'jpeg' | 'png' | 'webp';
+
+export type ImageCompressionPreset = 'high' | 'balanced' | 'compact';
+
+export interface ImageBufferResult {
+  ok: boolean;
+  bytes?: Uint8Array;
+  mimeType?: string;
+  missing?: boolean;
+  error?: string;
+}
+
+export interface SaveConvertedImagePayload {
+  sourcePath: string;
+  format: ImageOutputFormat;
+  bytes: Uint8Array;
+  suffix?: string;
+}
 
 export interface ShelfItem {
   id: string;
@@ -19,8 +44,48 @@ export interface ShelfState {
   dockSide: DockSide;
   isPinned: boolean;
   isExpanded: boolean;
+  shakeToWake: boolean;
   hotkey: string;
 }
+
+export type QuickLookKind = 'image' | 'text' | 'info';
+
+export interface QuickLookData {
+  ok: boolean;
+  kind: QuickLookKind;
+  name: string;
+  path: string;
+  ext: string;
+  size: number;
+  mtimeMs: number;
+  isDirectory: boolean;
+  childCount?: number;
+  mimeType?: string;
+  imageBytes?: Uint8Array;
+  textContent?: string;
+  truncated?: boolean;
+  missing?: boolean;
+  error?: string;
+}
+
+export interface ItemContextMenuPayload {
+  id: string;
+  path: string;
+  name: string;
+  isDirectory: boolean;
+  isTempArtifact: boolean;
+  selectedCount: number;
+}
+
+export type ItemContextMenuAction =
+  | 'quick-look'
+  | 'open'
+  | 'reveal'
+  | 'rename-copy'
+  | 'save-as'
+  | 'copy'
+  | 'remove'
+  | null;
 
 export interface FileActionResult {
   ok: boolean;
@@ -48,6 +113,14 @@ export interface DropShelfAPI {
   pickFolders: () => Promise<ShelfItem[]>;
   startDrag: (paths: string[]) => void;
   packZip: (paths: string[], customName?: string) => Promise<ShelfItem>;
+  readImageBuffer: (filePath: string) => Promise<ImageBufferResult>;
+  saveConvertedImage: (payload: SaveConvertedImagePayload) => Promise<ShelfItem>;
+  mergeImagesToPdf: (paths: string[], customName?: string) => Promise<ShelfItem>;
+  previewFile: (filePath: string) => Promise<QuickLookData>;
+  createRenamedCopy: (sourcePath: string, newName: string) => Promise<ShelfItem>;
+  showItemContextMenu: (
+    payload: ItemContextMenuPayload
+  ) => Promise<ItemContextMenuAction>;
   triggerPaste: () => void;
   pasteClipboard: () => Promise<ClipboardPasteResult>;
   copyFiles: (paths: string[]) => Promise<ClipboardCopyResult>;
@@ -57,6 +130,7 @@ export interface DropShelfAPI {
   getState: () => Promise<ShelfState>;
   setPinned: (pinned: boolean) => Promise<ShelfState>;
   setDockSide: (side: DockSide) => Promise<ShelfState>;
+  setShakeToWake: (enabled: boolean) => Promise<ShelfState>;
   setExpanded: (expanded: boolean) => Promise<ShelfState>;
   quitApp: () => void;
   onStateChanged: (callback: (state: ShelfState) => void) => () => void;

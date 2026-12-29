@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
-import type { DockSide, DropShelfAPI, ShelfState } from '../src/types/shelf';
+import type {
+  DockSide,
+  DropShelfAPI,
+  ItemContextMenuPayload,
+  SaveConvertedImagePayload,
+  ShelfState,
+} from '../src/types/shelf';
 
 // Automatically purge Blink's decoded image/font/resource cache when main process signals idle sleep
 ipcRenderer.on('shelf:trim-memory', () => {
@@ -24,6 +30,18 @@ const api: DropShelfAPI = {
   startDrag: (paths: string[]) => ipcRenderer.send('shelf:start-drag', paths),
   packZip: (paths: string[], customName?: string) =>
     ipcRenderer.invoke('shelf:pack-zip', paths, customName),
+  readImageBuffer: (filePath: string) =>
+    ipcRenderer.invoke('shelf:read-image-buffer', filePath),
+  saveConvertedImage: (payload: SaveConvertedImagePayload) =>
+    ipcRenderer.invoke('shelf:save-converted-image', payload),
+  mergeImagesToPdf: (paths: string[], customName?: string) =>
+    ipcRenderer.invoke('shelf:merge-images-to-pdf', paths, customName),
+  previewFile: (filePath: string) =>
+    ipcRenderer.invoke('shelf:preview-file', filePath),
+  createRenamedCopy: (sourcePath: string, newName: string) =>
+    ipcRenderer.invoke('shelf:create-renamed-copy', sourcePath, newName),
+  showItemContextMenu: (payload: ItemContextMenuPayload) =>
+    ipcRenderer.invoke('shelf:show-item-context-menu', payload),
   triggerPaste: () => ipcRenderer.send('shelf:trigger-paste'),
   pasteClipboard: () => ipcRenderer.invoke('shelf:paste-clipboard'),
   copyFiles: (paths: string[]) => ipcRenderer.invoke('shelf:copy-files', paths),
@@ -34,6 +52,8 @@ const api: DropShelfAPI = {
   getState: () => ipcRenderer.invoke('shelf:get-state'),
   setPinned: (pinned: boolean) => ipcRenderer.invoke('shelf:set-pinned', pinned),
   setDockSide: (side: DockSide) => ipcRenderer.invoke('shelf:set-dock-side', side),
+  setShakeToWake: (enabled: boolean) =>
+    ipcRenderer.invoke('shelf:set-shake-to-wake', enabled),
   setExpanded: (expanded: boolean) => ipcRenderer.invoke('shelf:set-expanded', expanded),
   quitApp: () => ipcRenderer.send('shelf:quit'),
   onStateChanged: (callback: (state: ShelfState) => void) => {

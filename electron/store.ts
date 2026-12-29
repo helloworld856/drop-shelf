@@ -6,11 +6,13 @@ import type { DockSide } from '../src/types/shelf';
 export interface UserPreferences {
   dockSide: DockSide;
   isPinned: boolean;
+  shakeToWake: boolean;
 }
 
 const DEFAULT_PREFS: UserPreferences = {
   dockSide: 'right',
   isPinned: false,
+  shakeToWake: true,
 };
 
 function getPrefsPath(): string {
@@ -25,6 +27,10 @@ export function loadPreferences(): UserPreferences {
     return {
       dockSide: raw?.dockSide === 'left' ? 'left' : 'right',
       isPinned: Boolean(raw?.isPinned),
+      shakeToWake:
+        typeof raw?.shakeToWake === 'boolean'
+          ? raw.shakeToWake
+          : DEFAULT_PREFS.shakeToWake,
     };
   } catch {
     return { ...DEFAULT_PREFS };

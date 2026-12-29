@@ -16,11 +16,15 @@ interface FileCardProps {
   onReveal: (path: string) => void;
   onOpen: (path: string) => void;
   onSaveAs: (item: ShelfItem) => void;
+  onContextMenuItem: (item: ShelfItem) => void;
 }
 
 function getTempBadgeText(item: ShelfItem): string | null {
   if (item.tempKind === 'clipboard-image') return '剪贴板截图';
   if (item.tempKind === 'clipboard-text') return '剪贴板文本';
+  if (item.tempKind === 'converted-image') return '已转换，可拖出';
+  if (item.tempKind === 'merged-pdf') return '合并 PDF，可拖出';
+  if (item.tempKind === 'renamed-copy') return '副本，可拖出';
   if (item.isZipResult || item.tempKind === 'zip') return '新归档，可拖出';
   return null;
 }
@@ -38,6 +42,7 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     onReveal,
     onOpen,
     onSaveAs,
+    onContextMenuItem,
   }) => {
     const rowClasses = selected
       ? isDark
@@ -62,7 +67,12 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
         onDragStart={(e) => onDragStartItem(e, item)}
         onClick={(e) => onToggleSelect(item.id, e.shiftKey)}
         onDoubleClick={() => onOpen(item.path)}
-        title={`${item.name}\n按住直接拖出 · 单击选择 (Shift 连选) · 双击打开 · Ctrl+C 复制`}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onContextMenuItem(item);
+        }}
+        title={`${item.name}\n按住直接拖出 · 单击选择 · 空格快速预览 · 右键菜单`}
         className={`shelf-row-virtual ${
           animateEntrance ? 'apple-item-enter' : ''
         } group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-colors duration-150 cursor-grab active:cursor-grabbing ${rowClasses}`}

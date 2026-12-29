@@ -7,17 +7,31 @@ import {
   ChevronRight,
   ClipboardPaste,
   Ellipsis,
+  FileText,
   Loader2,
   Moon,
   PanelLeft,
   PanelRight,
   Pin,
   Plus,
+  SlidersHorizontal,
   Sun,
 } from 'lucide-react';
-import type { ShelfItem, ShelfState } from './types/shelf';
+import type {
+  ImageCompressionPreset,
+  ImageOutputFormat,
+  ShelfItem,
+  ShelfState,
+} from './types/shelf';
 import { FileCard } from './components/FileCard';
+import { QuickLookModal } from './components/QuickLookModal';
 import { formatBytes } from './utils/format';
+import {
+  convertImageBytes,
+  IMAGE_PRESET_CONFIG,
+  isProcessableImage,
+  OUTPUT_LABEL_BY_FORMAT,
+} from './utils/imageProcessor';
 
 const STAGED_STORAGE_KEY = 'dropshelf-staged-paths';
 const THEME_STORAGE_KEY = 'dropshelf-theme';
@@ -55,6 +69,7 @@ export const App: React.FC = () => {
     dockSide: 'right',
     isPinned: false,
     isExpanded: true,
+    shakeToWake: true,
     hotkey: 'Alt+S',
   });
   const [keepMountedDuringCollapse, setKeepMountedDuringCollapse] = useState(true);
@@ -74,6 +89,8 @@ export const App: React.FC = () => {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [isDragOver, setIsDragOver] = useState(false);
   const [isPacking, setIsPacking] = useState(false);
+  const [isProcessingImages, setIsProcessingImages] = useState(false);
+  const [processingLabel, setProcessingLabel] = useState('');
   const [customZipName, setCustomZipName] = useState('');
   const [clearAfterZip, setClearAfterZip] = useState<boolean>(() =>
     readBoolStorage(CLEAR_AFTER_ZIP_KEY, false)
@@ -82,9 +99,18 @@ export const App: React.FC = () => {
     readBoolStorage(AUTO_REMOVE_DRAG_KEY, false)
   );
   const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [showImageTools, setShowImageTools] = useState(false);
+  const [imageFormat, setImageFormat] = useState<ImageOutputFormat>('jpeg');
+  const [imagePreset, setImagePreset] = useState<ImageCompressionPreset>('balanced');
+  const [quickLookItem, setQuickLookItem] = useState<ShelfItem | null>(null);
+  const [renameTarget, setRenameTarget] = useState<ShelfItem | null>(null);
+  const [renameInput, setRenameInput] = useState('');
+  const [isRenamingCopy, setIsRenamingCopy] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const imageToolsRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isOutboundDragRef = useRef(false);
   const outboundTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -132,6 +158,34 @@ export const App: React.FC = () => {
     [targetItemsForAction]
   );
 
+  const allTargetsAreImages = useMemo(
+    () =>
+      targetItemsForAction.length > 0 &&
+      targetItemsForAction.every(isProcessableImage),
+    [targetItemsForAction]
+  );
+
+  useEffect(() => {
+    if (!allTargetsAreImages && showImageTools) {
+      setShowImageTools(false);
+    }
+  }, [allTargetsAreImages, showImageTools]);
+
+  useEffect(() => {
+    if (quickLookItem && !items.some((i) => i.id === quickLookItem.id)) {
+      setQuickLookItem(null);
+    }
+  }, [items, quickLookItem]);
+
+  useEffect(() => {
+    if (!renameTarget) return;
+    const raf = requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [renameTarget]);
+
   // Snapshot latest state for stable callbacks so FileCard React.memo stays O(1) on selection toggles
   const latestRef = useRef({
     items,
@@ -139,6 +193,9 @@ export const App: React.FC = () => {
     targetItemsForAction,
     isPinned: shelfState.isPinned,
     showMoreMenu,
+    showImageTools,
+    quickLookItem,
+    renameTarget,
     autoRemoveOnDragOut,
   });
   latestRef.current = {
@@ -147,6 +204,9 @@ export const App: React.FC = () => {
     targetItemsForAction,
     isPinned: shelfState.isPinned,
     showMoreMenu,
+    showImageTools,
+    quickLookItem,
+    renameTarget,
     autoRemoveOnDragOut,
   };
 
@@ -184,6 +244,13 @@ export const App: React.FC = () => {
       }
       return next;
     });
+  };
+
+  const handleToggleShakeToWake = () => {
+    if (!window.dropShelf) return;
+    void window.dropShelf
+      .setShakeToWake(!shelfState.shakeToWake)
+      .then(setShelfState);
   };
 
   const showToast = useCallback((text: string, isWarning = false) => {
@@ -324,6 +391,9 @@ export const App: React.FC = () => {
       if (!next.isExpanded) {
         resetIncomingDragState();
         setShowMoreMenu(false);
+        setShowImageTools(false);
+        setQuickLookItem(null);
+        setRenameTarget(null);
       }
     });
 
@@ -431,17 +501,25 @@ export const App: React.FC = () => {
     }
   }, [items, hasHydratedItems]);
 
-  // Close popover menu when clicking outside
+  // Close popover menus when clicking outside
   useEffect(() => {
-    if (!showMoreMenu) return;
+    if (!showMoreMenu && !showImageTools) return;
     const handleOutside = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (showMoreMenu && menuRef.current && !menuRef.current.contains(target)) {
         setShowMoreMenu(false);
+      }
+      if (
+        showImageTools &&
+        imageToolsRef.current &&
+        !imageToolsRef.current.contains(target)
+      ) {
+        setShowImageTools(false);
       }
     };
     window.addEventListener('mousedown', handleOutside);
     return () => window.removeEventListener('mousedown', handleOutside);
-  }, [showMoreMenu]);
+  }, [showMoreMenu, showImageTools]);
 
   // Native DOM paste listener (0ms C++ fast-path for Explorer/Finder copied files, main fallback for images/text)
   useEffect(() => {
@@ -499,7 +577,15 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         resetIncomingDragState();
         clearOutboundDragLock();
-        if (current.showMoreMenu) {
+        if (current.renameTarget) {
+          e.preventDefault();
+          setRenameTarget(null);
+        } else if (current.quickLookItem) {
+          e.preventDefault();
+          setQuickLookItem(null);
+        } else if (current.showImageTools) {
+          setShowImageTools(false);
+        } else if (current.showMoreMenu) {
           setShowMoreMenu(false);
         } else if (current.selectedIds.size > 0) {
           setSelectedIds(new Set());
@@ -509,7 +595,76 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (isInputFocused) return;
+      if (isInputFocused || current.renameTarget) return;
+
+      // Space: macOS Quick Look toggle on selected item
+      if (
+        (e.code === 'Space' || e.key === ' ') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey
+      ) {
+        if (current.quickLookItem) {
+          e.preventDefault();
+          setQuickLookItem(null);
+          return;
+        }
+        if (current.selectedIds.size > 0 && current.items.length > 0) {
+          const anchor =
+            lastSelectedIdRef.current &&
+            current.selectedIds.has(lastSelectedIdRef.current)
+              ? current.items.find((i) => i.id === lastSelectedIdRef.current)
+              : null;
+          const targetItem =
+            anchor ||
+            current.items.find((i) => current.selectedIds.has(i.id)) ||
+            null;
+          if (targetItem) {
+            e.preventDefault();
+            setShowMoreMenu(false);
+            setShowImageTools(false);
+            setQuickLookItem(targetItem);
+            return;
+          }
+        }
+      }
+
+      // ArrowUp / ArrowDown: step through items (and live-switch Quick Look when open)
+      if (
+        (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        current.items.length > 0 &&
+        (current.quickLookItem || current.selectedIds.size > 0)
+      ) {
+        e.preventDefault();
+        const activeId =
+          current.quickLookItem?.id ||
+          (lastSelectedIdRef.current &&
+          current.selectedIds.has(lastSelectedIdRef.current)
+            ? lastSelectedIdRef.current
+            : current.items.find((i) => current.selectedIds.has(i.id))?.id) ||
+          current.items[0].id;
+
+        const curIdx = current.items.findIndex((i) => i.id === activeId);
+        const nextIdx =
+          curIdx === -1
+            ? 0
+            : e.key === 'ArrowUp'
+              ? Math.max(0, curIdx - 1)
+              : Math.min(current.items.length - 1, curIdx + 1);
+        const nextItem = current.items[nextIdx];
+        if (nextItem) {
+          lastSelectedIdRef.current = nextItem.id;
+          setSelectedIds(new Set([nextItem.id]));
+          if (current.quickLookItem) {
+            setQuickLookItem(nextItem);
+          }
+        }
+        return;
+      }
 
       if (
         (e.ctrlKey || e.metaKey) &&
@@ -517,7 +672,7 @@ export const App: React.FC = () => {
         !e.altKey &&
         e.key.toLowerCase() === 'a'
       ) {
-        if (current.items.length > 0) {
+        if (!current.quickLookItem && current.items.length > 0) {
           e.preventDefault();
           setSelectedIds(new Set(current.items.map((i) => i.id)));
         }
@@ -703,9 +858,10 @@ export const App: React.FC = () => {
   );
 
   const handlePackZip = async () => {
-    if (targetItemsForAction.length === 0 || isPacking) return;
+    if (targetItemsForAction.length === 0 || isPacking || isProcessingImages) return;
     setIsPacking(true);
     setShowMoreMenu(false);
+    setShowImageTools(false);
     try {
       const sourcePaths = targetItemsForAction.map((i) => i.path);
       const sourceIds = new Set(targetItemsForAction.map((i) => i.id));
@@ -729,6 +885,127 @@ export const App: React.FC = () => {
       showToast(msg, true);
     } finally {
       setIsPacking(false);
+    }
+  };
+
+  const handleConvertImages = async () => {
+    if (!allTargetsAreImages || isProcessingImages || isPacking) return;
+    const targets = targetItemsForAction;
+    if (targets.length === 0) return;
+
+    setIsProcessingImages(true);
+    setShowImageTools(false);
+    setShowMoreMenu(false);
+
+    const presetMeta = IMAGE_PRESET_CONFIG[imagePreset];
+    const formatLabel = OUTPUT_LABEL_BY_FORMAT[imageFormat];
+    const createdItems: ShelfItem[] = [];
+    let totalInputBytes = 0;
+    let totalOutputBytes = 0;
+    let failedCount = 0;
+    let lastError = '';
+
+    try {
+      for (let idx = 0; idx < targets.length; idx++) {
+        const source = targets[idx];
+        setProcessingLabel(
+          targets.length > 1
+            ? `正在转换 ${idx + 1}/${targets.length}…`
+            : '正在转换图片…'
+        );
+
+        try {
+          const bufRes = await window.dropShelf.readImageBuffer(source.path);
+          if (!bufRes.ok || !bufRes.bytes || !bufRes.mimeType) {
+            failedCount++;
+            lastError = bufRes.error || '读取图片失败';
+            continue;
+          }
+
+          const outBytes = await convertImageBytes(
+            bufRes.bytes,
+            bufRes.mimeType,
+            imageFormat,
+            imagePreset
+          );
+
+          const savedItem = await window.dropShelf.saveConvertedImage({
+            sourcePath: source.path,
+            format: imageFormat,
+            bytes: outBytes,
+            suffix: presetMeta.suffix,
+          });
+
+          createdItems.push(savedItem);
+          totalInputBytes += source.size;
+          totalOutputBytes += savedItem.size;
+        } catch (err) {
+          failedCount++;
+          lastError = err instanceof Error ? err.message : '图片转换失败';
+        }
+      }
+
+      if (createdItems.length > 0) {
+        const createdIds = new Set(createdItems.map((i) => i.id));
+        setItems((prev) => [
+          ...createdItems,
+          ...prev.filter((i) => !createdIds.has(i.id)),
+        ]);
+        lastSelectedIdRef.current = createdItems[0].id;
+        setSelectedIds(createdIds);
+
+        if (totalInputBytes > 0 && totalOutputBytes < totalInputBytes) {
+          const savedPct = Math.max(
+            1,
+            Math.round(((totalInputBytes - totalOutputBytes) / totalInputBytes) * 100)
+          );
+          showToast(
+            `已转为 ${formatLabel}（${formatBytes(totalInputBytes)} → ${formatBytes(totalOutputBytes)}，瘦身 ${savedPct}%）`
+          );
+        } else {
+          showToast(
+            createdItems.length === 1
+              ? `已转换为 ${createdItems[0].name}`
+              : `已转换 ${createdItems.length} 张图片为 ${formatLabel}`
+          );
+        }
+      } else {
+        showToast(lastError || '图片转换失败', true);
+      }
+
+      if (createdItems.length > 0 && failedCount > 0) {
+        showToast(`已转换 ${createdItems.length} 张，${failedCount} 张失败`, true);
+      }
+    } finally {
+      setIsProcessingImages(false);
+      setProcessingLabel('');
+    }
+  };
+
+  const handleMergePdf = async () => {
+    if (!allTargetsAreImages || isProcessingImages || isPacking) return;
+    const targets = targetItemsForAction;
+    if (targets.length === 0) return;
+
+    setIsProcessingImages(true);
+    setProcessingLabel('正在合并 PDF…');
+    setShowImageTools(false);
+    setShowMoreMenu(false);
+
+    try {
+      const pdfItem = await window.dropShelf.mergeImagesToPdf(
+        targets.map((i) => i.path)
+      );
+      setItems((prev) => [pdfItem, ...prev.filter((i) => i.id !== pdfItem.id)]);
+      lastSelectedIdRef.current = pdfItem.id;
+      setSelectedIds(new Set([pdfItem.id]));
+      showToast(`已生成 ${pdfItem.name}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '合并 PDF 失败';
+      showToast(msg, true);
+    } finally {
+      setIsProcessingImages(false);
+      setProcessingLabel('');
     }
   };
 
@@ -762,6 +1039,124 @@ export const App: React.FC = () => {
       }
     },
     [showToast]
+  );
+
+  const openRenameCopySheet = useCallback((item: ShelfItem) => {
+    if (item.isDirectory) return;
+    const ext = item.ext || '';
+    const stem =
+      ext && item.name.toLowerCase().endsWith(ext.toLowerCase())
+        ? item.name.slice(0, item.name.length - ext.length)
+        : item.name;
+    setShowMoreMenu(false);
+    setShowImageTools(false);
+    setQuickLookItem(null);
+    setRenameInput(stem);
+    setRenameTarget(item);
+  }, []);
+
+  const handleSubmitRenameCopy = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!renameTarget || isRenamingCopy) return;
+    const trimmed = renameInput.trim();
+    if (!trimmed) {
+      showToast('请输入新文件名称', true);
+      return;
+    }
+
+    setIsRenamingCopy(true);
+    try {
+      const copied = await window.dropShelf.createRenamedCopy(
+        renameTarget.path,
+        trimmed
+      );
+      setItems((prev) => [
+        copied,
+        ...prev.filter((i) => i.id !== copied.id),
+      ]);
+      lastSelectedIdRef.current = copied.id;
+      setSelectedIds(new Set([copied.id]));
+      setRenameTarget(null);
+      showToast(`已生成副本 ${copied.name}`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : '生成重命名副本失败',
+        true
+      );
+    } finally {
+      setIsRenamingCopy(false);
+    }
+  };
+
+  const handleItemContextMenu = useCallback(
+    async (item: ShelfItem) => {
+      if (!window.dropShelf) return;
+      const cur = latestRef.current;
+      let activeSelectionIds = cur.selectedIds;
+
+      if (!activeSelectionIds.has(item.id)) {
+        activeSelectionIds = new Set([item.id]);
+        lastSelectedIdRef.current = item.id;
+        setSelectedIds(activeSelectionIds);
+      }
+
+      setShowMoreMenu(false);
+      setShowImageTools(false);
+
+      const action = await window.dropShelf.showItemContextMenu({
+        id: item.id,
+        path: item.path,
+        name: item.name,
+        isDirectory: item.isDirectory,
+        isTempArtifact: Boolean(item.isZipResult || item.tempKind),
+        selectedCount: activeSelectionIds.size,
+      });
+
+      if (!action) return;
+
+      if (action === 'quick-look') {
+        setQuickLookItem(item);
+      } else if (action === 'open') {
+        void handleOpen(item.path);
+      } else if (action === 'reveal') {
+        void handleReveal(item.path);
+      } else if (action === 'rename-copy') {
+        openRenameCopySheet(item);
+      } else if (action === 'save-as') {
+        void handleSaveAs(item);
+      } else if (action === 'copy') {
+        const latestSel = latestRef.current.selectedIds;
+        const paths =
+          latestSel.has(item.id) && latestSel.size > 1
+            ? latestRef.current.items
+                .filter((i) => latestSel.has(i.id))
+                .map((i) => i.path)
+            : [item.path];
+        void handleCopyPaths(paths);
+      } else if (action === 'remove') {
+        const latestSel = latestRef.current.selectedIds;
+        if (latestSel.has(item.id) && latestSel.size > 1) {
+          if (
+            lastSelectedIdRef.current &&
+            latestSel.has(lastSelectedIdRef.current)
+          ) {
+            lastSelectedIdRef.current = null;
+          }
+          setItems((prev) => prev.filter((i) => !latestSel.has(i.id)));
+          setSelectedIds(new Set());
+        } else {
+          removeItem(item.id);
+        }
+      }
+    },
+    [
+      handleCopyPaths,
+      handleOpen,
+      handleReveal,
+      handleSaveAs,
+      openRenameCopySheet,
+      removeItem,
+    ]
   );
 
   const isRight = shelfState.dockSide === 'right';
@@ -831,7 +1226,7 @@ export const App: React.FC = () => {
         >
           {/* Dynamic-Island style subtle top capsule toast */}
           <div
-            className={`pointer-events-none absolute top-3 inset-x-0 z-40 flex justify-center transition-[transform,opacity] duration-250 apple-spring ${
+            className={`pointer-events-none absolute top-3 inset-x-0 z-50 flex justify-center transition-[transform,opacity] duration-250 apple-spring ${
               toast
                 ? 'opacity-100 translate-y-0 scale-100'
                 : 'opacity-0 -translate-y-2 scale-95'
@@ -851,10 +1246,106 @@ export const App: React.FC = () => {
             </div>
           </div>
 
+          {/* macOS Quick Look Preview Overlay (Space) */}
+          {quickLookItem && (
+            <QuickLookModal
+              item={quickLookItem}
+              isDark={isDark}
+              onClose={() => setQuickLookItem(null)}
+              onOpenExternal={handleOpen}
+            />
+          )}
+
+          {/* Rename Copy Sheet (creates clean-named staging copy without touching original file) */}
+          {renameTarget && (
+            <div
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget && !isRenamingCopy) {
+                  setRenameTarget(null);
+                }
+              }}
+              className="absolute inset-0 z-30 flex items-center justify-center p-4 bg-black/25"
+            >
+              <form
+                onSubmit={handleSubmitRenameCopy}
+                className={`apple-item-enter w-full p-3.5 rounded-[16px] shadow-[0_14px_36px_rgba(0,0,0,0.28)] border ${
+                  isDark
+                    ? 'bg-[#2C2C2E]/[0.99] border-white/14 text-[#F5F5F7]'
+                    : 'bg-white/[0.99] border-black/[0.09] text-[#1D1D1F]'
+                } space-y-2.5`}
+              >
+                <div>
+                  <div className="text-[13px] font-semibold tracking-[-0.01em]">
+                    重命名副本
+                  </div>
+                  <div
+                    className={`text-[11px] mt-0.5 leading-snug ${
+                      isDark ? 'text-[#98989D]' : 'text-[#86868B]'
+                    }`}
+                  >
+                    以干净文件名生成新副本上架，不修改磁盘原文件
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={renameInputRef}
+                    type="text"
+                    value={renameInput}
+                    disabled={isRenamingCopy}
+                    onChange={(e) => setRenameInput(e.target.value)}
+                    placeholder="输入新名称"
+                    className={`min-w-0 flex-1 px-2.5 py-1.5 rounded-[9px] text-[12.5px] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/55 ${
+                      isDark
+                        ? 'bg-black/40 text-white placeholder:text-[#636366]'
+                        : 'bg-black/[0.055] text-[#1D1D1F] placeholder:text-[#AEAEB2]'
+                    }`}
+                  />
+                  {renameTarget.ext && (
+                    <span
+                      className={`px-2 py-1.5 rounded-[8px] text-[11.5px] font-medium shrink-0 select-none ${
+                        isDark
+                          ? 'bg-white/10 text-[#98989D]'
+                          : 'bg-black/[0.05] text-[#6E6E73]'
+                      }`}
+                    >
+                      {renameTarget.ext}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={isRenamingCopy}
+                    onClick={() => setRenameTarget(null)}
+                    className={`h-7 px-3 rounded-full text-[12px] font-medium transition-colors ${
+                      isDark
+                        ? 'bg-white/10 hover:bg-white/15 text-[#E5E5EA]'
+                        : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
+                    }`}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isRenamingCopy || !renameInput.trim()}
+                    className="h-7 px-3.5 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.98] disabled:opacity-50 text-white text-[12px] font-medium shadow-sm inline-flex items-center gap-1 transition-[background-color,transform,opacity]"
+                  >
+                    {isRenamingCopy && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    <span>生成副本</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          )}
+
           {/* Gentle Apple AirDrop-style Drop Overlay */}
           {isDragOver && (
             <div
-              className={`pointer-events-none absolute inset-2.5 z-30 rounded-[15px] flex flex-col items-center justify-center gap-2 ${
+              className={`pointer-events-none absolute inset-2.5 z-40 rounded-[15px] flex flex-col items-center justify-center gap-2 ${
                 isDark
                   ? 'bg-[#1C1C1E]/92 ring-1 ring-inset ring-[#0A84FF]/60'
                   : 'bg-white/92 ring-1 ring-inset ring-[#007AFF]/45'
@@ -1026,7 +1517,8 @@ export const App: React.FC = () => {
                     isDark ? 'text-[#636366]' : 'text-[#AEAEB2]'
                   }`}
                 >
-                  {shelfState.hotkey} 随时呼出 · Ctrl+V 粘贴截图与文本
+                  {shelfState.shakeToWake ? '晃动鼠标或 ' : ''}
+                  {shelfState.hotkey} 呼出 · Ctrl+V 粘贴截图与文本
                 </span>
               </div>
             ) : (
@@ -1044,6 +1536,7 @@ export const App: React.FC = () => {
                   onReveal={handleReveal}
                   onOpen={handleOpen}
                   onSaveAs={handleSaveAs}
+                  onContextMenuItem={handleItemContextMenu}
                 />
               ))
             )}
@@ -1052,6 +1545,156 @@ export const App: React.FC = () => {
           {/* Clean Apple Control-Bar Footer (only visible when items exist) */}
           {items.length > 0 && (
             <footer className={`relative px-3 py-2.5 border-t ${dividerColor}`}>
+              {showImageTools && allTargetsAreImages && (
+                <div
+                  ref={imageToolsRef}
+                  className={`apple-item-enter absolute bottom-[54px] right-3 left-3 z-30 p-3 rounded-[16px] shadow-[0_12px_32px_rgba(0,0,0,0.22)] border ${
+                    isDark
+                      ? 'bg-[#2C2C2E]/[0.98] border-white/12 text-[#F5F5F7]'
+                      : 'bg-white/[0.98] border-black/[0.08] text-[#1D1D1F]'
+                  } space-y-2.5`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-semibold tracking-[-0.01em]">
+                      图片轻加工
+                    </span>
+                    <span
+                      className={`text-[11px] tabular-nums ${
+                        isDark ? 'text-[#98989D]' : 'text-[#86868B]'
+                      }`}
+                    >
+                      {targetItemsForAction.length} 张 · {formatBytes(totalTargetSize)}
+                    </span>
+                  </div>
+
+                  {/* Format Segmented Control */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span
+                        className={`text-[11px] font-medium ${
+                          isDark ? 'text-[#98989D]' : 'text-[#86868B]'
+                        }`}
+                      >
+                        输出格式
+                      </span>
+                    </div>
+                    <div
+                      className={`grid grid-cols-3 p-0.5 rounded-[9px] ${
+                        isDark ? 'bg-black/35' : 'bg-black/[0.06]'
+                      }`}
+                    >
+                      {(['jpeg', 'png', 'webp'] as ImageOutputFormat[]).map((fmt) => {
+                        const active = imageFormat === fmt;
+                        return (
+                          <button
+                            key={fmt}
+                            type="button"
+                            onClick={() => setImageFormat(fmt)}
+                            className={`h-6 rounded-[7px] text-[11.5px] font-medium transition-colors ${
+                              active
+                                ? isDark
+                                  ? 'bg-[#48484A] text-white shadow-sm'
+                                  : 'bg-white text-[#1D1D1F] shadow-sm'
+                                : isDark
+                                  ? 'text-[#98989D] hover:text-white'
+                                  : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+                            }`}
+                          >
+                            {OUTPUT_LABEL_BY_FORMAT[fmt]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Quality / Resize Preset Segmented Control */}
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <span
+                        className={`text-[11px] font-medium ${
+                          isDark ? 'text-[#98989D]' : 'text-[#86868B]'
+                        }`}
+                      >
+                        体积压缩
+                      </span>
+                      <span
+                        className={`text-[10.5px] tabular-nums ${
+                          isDark ? 'text-[#8E8E93]' : 'text-[#86868B]'
+                        }`}
+                      >
+                        {imageFormat === 'png' && imagePreset === 'high'
+                          ? '无损原尺寸 · 保留透明'
+                          : IMAGE_PRESET_CONFIG[imagePreset].hint}
+                      </span>
+                    </div>
+                    <div
+                      className={`grid grid-cols-3 p-0.5 rounded-[9px] ${
+                        isDark ? 'bg-black/35' : 'bg-black/[0.06]'
+                      }`}
+                    >
+                      {(['high', 'balanced', 'compact'] as ImageCompressionPreset[]).map(
+                        (preset) => {
+                          const active = imagePreset === preset;
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setImagePreset(preset)}
+                              className={`h-6 rounded-[7px] text-[11.5px] font-medium transition-colors ${
+                                active
+                                  ? isDark
+                                    ? 'bg-[#48484A] text-white shadow-sm'
+                                    : 'bg-white text-[#1D1D1F] shadow-sm'
+                                  : isDark
+                                    ? 'text-[#98989D] hover:text-white'
+                                    : 'text-[#6E6E73] hover:text-[#1D1D1F]'
+                              }`}
+                            >
+                              {IMAGE_PRESET_CONFIG[preset].label}
+                            </button>
+                          );
+                        }
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Primary Convert Action */}
+                  <button
+                    type="button"
+                    disabled={isProcessingImages || isPacking}
+                    onClick={handleConvertImages}
+                    className="w-full h-8 px-3 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.985] disabled:opacity-50 text-white text-[12px] font-medium shadow-[0_1px_2px_rgba(0,122,255,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center gap-1.5 transition-[background-color,transform,opacity] tabular-nums"
+                  >
+                    <span>
+                      {imagePreset === 'high'
+                        ? `转为 ${OUTPUT_LABEL_BY_FORMAT[imageFormat]} (${targetItemsForAction.length} 张)`
+                        : `转为 ${OUTPUT_LABEL_BY_FORMAT[imageFormat]} 并压缩 (${targetItemsForAction.length} 张)`}
+                    </span>
+                  </button>
+
+                  {/* Divider + Merge to PDF Action */}
+                  <div className={`pt-2 border-t ${dividerColor}`}>
+                    <button
+                      type="button"
+                      disabled={isProcessingImages || isPacking}
+                      onClick={handleMergePdf}
+                      className={`w-full h-8 px-3 rounded-full text-[12px] font-medium flex items-center justify-center gap-1.5 active:scale-[0.985] disabled:opacity-50 transition-[background-color,transform,opacity] tabular-nums ${
+                        isDark
+                          ? 'bg-white/10 hover:bg-white/15 text-[#F5F5F7]'
+                          : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5 stroke-[1.9] text-[#007AFF]" />
+                      <span>
+                        {targetItemsForAction.length === 1
+                          ? '导出为 A4 PDF'
+                          : `合并为单个 PDF (${targetItemsForAction.length} 页)`}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {showMoreMenu && (
                 <div
                   ref={menuRef}
@@ -1133,6 +1776,30 @@ export const App: React.FC = () => {
                     </button>
                   </div>
 
+                  {/* iOS-style Toggle Switch: Shake-to-Wake */}
+                  <div className="flex items-center justify-between py-0.5">
+                    <span className="text-[12px]">晃动鼠标呼出暂存架</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={shelfState.shakeToWake}
+                      onClick={handleToggleShakeToWake}
+                      className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
+                        shelfState.shakeToWake
+                          ? 'bg-[#34C759]'
+                          : isDark
+                            ? 'bg-white/20'
+                            : 'bg-black/15'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ${
+                          shelfState.shakeToWake ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
                   <div
                     className={`pt-2 border-t ${dividerColor} flex items-center justify-between`}
                   >
@@ -1198,28 +1865,61 @@ export const App: React.FC = () => {
                 {/* Signature Apple Blue Primary Capsule */}
                 <button
                   type="button"
-                  disabled={isPacking}
+                  disabled={isPacking || isProcessingImages}
                   onClick={handlePackZip}
-                  className="flex-1 h-8 px-3.5 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.985] disabled:opacity-50 text-white text-[12px] font-medium shadow-[0_1px_2px_rgba(0,122,255,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center gap-1.5 transition-[background-color,transform,opacity] tabular-nums"
+                  className="flex-1 min-w-0 h-8 px-3 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.985] disabled:opacity-50 text-white text-[12px] font-medium shadow-[0_1px_2px_rgba(0,122,255,0.28),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-center justify-center gap-1.5 transition-[background-color,transform,opacity] tabular-nums"
                 >
                   {isPacking ? (
                     <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>正在归档…</span>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span className="truncate">正在归档…</span>
+                    </>
+                  ) : isProcessingImages ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span className="truncate">{processingLabel || '正在处理…'}</span>
                     </>
                   ) : (
-                    <span>
-                      归档为 ZIP ({targetItemsForAction.length} 项 ·{' '}
-                      {formatBytes(totalTargetSize)})
+                    <span className="truncate">
+                      {allTargetsAreImages
+                        ? `归档 ZIP (${targetItemsForAction.length}·${formatBytes(totalTargetSize)})`
+                        : `归档为 ZIP (${targetItemsForAction.length} 项 · ${formatBytes(totalTargetSize)})`}
                     </span>
                   )}
                 </button>
+
+                {/* Contextual Image Light-Processing Button (only when all targets are images) */}
+                {allTargetsAreImages && (
+                  <button
+                    type="button"
+                    disabled={isProcessingImages || isPacking}
+                    title="图片轻加工：格式互转、压缩瘦身、合并 PDF"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      setShowMoreMenu(false);
+                      setShowImageTools((v) => !v);
+                    }}
+                    className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors shrink-0 disabled:opacity-50 ${
+                      showImageTools
+                        ? 'bg-[#007AFF]/15 text-[#007AFF]'
+                        : isDark
+                          ? 'bg-white/10 hover:bg-white/15 text-[#F5F5F7]'
+                          : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 stroke-[2]" />
+                  </button>
+                )}
 
                 {/* More Options Circle Button */}
                 <button
                   type="button"
                   title="归档选项与清空"
-                  onClick={() => setShowMoreMenu((v) => !v)}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => {
+                    setShowImageTools(false);
+                    setShowMoreMenu((v) => !v);
+                  }}
                   className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors shrink-0 ${
                     showMoreMenu
                       ? 'bg-[#007AFF]/15 text-[#007AFF]'

@@ -20,16 +20,24 @@ import type {
   ClipboardCopyResult,
   DockSide,
   FileActionResult,
+  ItemContextMenuAction,
+  ItemContextMenuPayload,
+  SaveConvertedImagePayload,
   ShelfState,
 } from '../src/types/shelf';
 import { createShelfIcon } from './iconHelper';
 import {
   cleanupStaleStagingArchives,
   copyFilesToClipboard,
+  createRenamedCopyInStaging,
   getDragIconForPaths,
   inspectFilePaths,
+  mergeImagesToPdf,
   packPathsToZip,
   pasteFromClipboard,
+  readImageFileBuffer,
+  readQuickLookPreview,
+  saveConvertedImageToStaging,
   trimFileServiceCaches,
 } from './fileService';
 import { loadPreferences, savePreferences } from './store';
@@ -52,6 +60,15 @@ const NEAR_POLL_MS = 55;
 const FAR_POLL_MS = 220;
 const IDLE_PINNED_POLL_MS = 280;
 const IDLE_MEMORY_TRIM_DELAY_MS = 10_000;
+const SHAKE_IDLE_POLL_MS = 140;
+const SHAKE_BURST_POLL_MS = 30;
+const SHAKE_BURST_DURATION_MS = 850;
+const SHAKE_WINDOW_MS = 450;
+const SHAKE_MAX_STROKE_MS = 230;
+const SHAKE_MIN_STROKE_PX = 38;
+const SHAKE_MIN_TOTAL_SPAN_PX = 155;
+const SHAKE_REQUIRED_REVERSALS = 3;
+const SHAKE_WAKE_COOLDOWN_MS = 950;
 
 // Lightweight local-first engine tuning:
 // On Windows, software 2D Skia compositing on this small 372x588 overlay saves ~135 MB of private D3D11
@@ -95,6 +112,7 @@ let cachedWorkArea: Rectangle | null = null;
 let dockSide: DockSide = 'right';
 let isPinned = false;
 let isExpanded = true;
+let shakeToWake = true;
 let activeHotkey = 'Alt+S';
 let isModalOpen = false;
 let hasPointerEnteredSinceExpand = false;
@@ -102,18 +120,37 @@ let wasCursorInsideWindow = false;
 let graceUntil = Date.now() + 3000;
 let outsideSince: number | null = null;
 let edgeHoverSince: number | null = null;
+let lastCollapsedAt = 0;
+let shakeBurstUntil = 0;
+let shakeLastX = 0;
+let shakeLastY = 0;
+let shakeLastAt = 0;
+let shakeTurnX = 0;
+let shakeTurnY = 0;
+let shakeTurnAt = 0;
+let shakeDir: -1 | 0 | 1 = 0;
+const shakeReversals: Array<{ time: number; spanX: number }> = [];
+
+function resetShakeTracker() {
+  shakeLastAt = 0;
+  shakeTurnAt = 0;
+  shakeDir = 0;
+  shakeReversals.length = 0;
+  shakeBurstUntil = 0;
+}
 
 function getCurrentState(): ShelfState {
   return {
     dockSide,
     isPinned,
     isExpanded,
+    shakeToWake,
     hotkey: activeHotkey,
   };
 }
 
 function persistCurrentPrefs() {
-  savePreferences({ dockSide, isPinned });
+  savePreferences({ dockSide, isPinned, shakeToWake });
 }
 
 function broadcastState() {
@@ -280,6 +317,7 @@ function setExpanded(
   isExpanded = nextExpanded;
   outsideSince = null;
   edgeHoverSince = null;
+  resetShakeTracker();
 
   if (isExpanded) {
     cancelIdleMemoryTrim();
@@ -290,12 +328,134 @@ function setExpanded(
     mainWindow.setAlwaysOnTop(true, 'screen-saver');
     mainWindow.showInactive();
   } else {
+    lastCollapsedAt = Date.now();
     wasCursorInsideWindow = false;
     mainWindow.setIgnoreMouseEvents(true);
     scheduleIdleMemoryTrim();
   }
 
   broadcastState();
+}
+
+function evaluateShakeToWake(cursor: { x: number; y: number }, now: number): boolean {
+  if (!shakeToWake || now - lastCollapsedAt < SHAKE_WAKE_COOLDOWN_MS) {
+    if (shakeBurstUntil > 0 && now >= shakeBurstUntil) {
+      shakeBurstUntil = 0;
+      adjustSensorPollingRate();
+    }
+    return false;
+  }
+
+  if (shakeLastAt === 0 || now - shakeLastAt > 260) {
+    shakeLastX = cursor.x;
+    shakeLastY = cursor.y;
+    shakeLastAt = now;
+    shakeTurnX = cursor.x;
+    shakeTurnY = cursor.y;
+    shakeTurnAt = now;
+    shakeDir = 0;
+    shakeReversals.length = 0;
+    if (shakeBurstUntil > 0 && now >= shakeBurstUntil) {
+      shakeBurstUntil = 0;
+      adjustSensorPollingRate();
+    }
+    return false;
+  }
+
+  const stepDx = cursor.x - shakeLastX;
+  const stepDy = cursor.y - shakeLastY;
+  shakeLastX = cursor.x;
+  shakeLastY = cursor.y;
+  shakeLastAt = now;
+
+  // Temporarily boost sampling rate to 30ms when a brisk horizontal movement begins
+  if (Math.abs(stepDx) >= 28 && Math.abs(stepDy) <= Math.abs(stepDx) * 1.2) {
+    const wasInBurst = now < shakeBurstUntil;
+    shakeBurstUntil = now + SHAKE_BURST_DURATION_MS;
+    if (!wasInBurst) {
+      adjustSensorPollingRate();
+    }
+  } else if (shakeBurstUntil > 0 && now >= shakeBurstUntil) {
+    shakeBurstUntil = 0;
+    adjustSensorPollingRate();
+  }
+
+  while (shakeReversals.length > 0 && now - shakeReversals[0].time > SHAKE_WINDOW_MS) {
+    shakeReversals.shift();
+  }
+
+  if (shakeDir === 0) {
+    const dxFromTurn = cursor.x - shakeTurnX;
+    const dyFromTurn = Math.abs(cursor.y - shakeTurnY);
+    if (now - shakeTurnAt > SHAKE_MAX_STROKE_MS) {
+      shakeTurnX = cursor.x;
+      shakeTurnY = cursor.y;
+      shakeTurnAt = now;
+      return false;
+    }
+    if (Math.abs(dxFromTurn) >= SHAKE_MIN_STROKE_PX) {
+      if (dyFromTurn <= Math.abs(dxFromTurn) * 1.15) {
+        shakeDir = dxFromTurn > 0 ? 1 : -1;
+      }
+      shakeTurnX = cursor.x;
+      shakeTurnY = cursor.y;
+      shakeTurnAt = now;
+    }
+    return false;
+  }
+
+  if (shakeDir === 1) {
+    if (cursor.x > shakeTurnX) {
+      shakeTurnX = cursor.x;
+      shakeTurnY = cursor.y;
+      shakeTurnAt = now;
+    } else if (shakeTurnX - cursor.x >= SHAKE_MIN_STROKE_PX) {
+      const spanX = shakeTurnX - cursor.x;
+      const spanY = Math.abs(cursor.y - shakeTurnY);
+      const strokeMs = now - shakeTurnAt;
+      if (strokeMs <= SHAKE_MAX_STROKE_MS && spanY <= spanX * 1.15) {
+        shakeReversals.push({ time: now, spanX });
+        shakeDir = -1;
+      } else {
+        shakeReversals.length = 0;
+        shakeDir = strokeMs <= SHAKE_MAX_STROKE_MS && spanY <= spanX * 1.15 ? -1 : 0;
+      }
+      shakeTurnX = cursor.x;
+      shakeTurnY = cursor.y;
+      shakeTurnAt = now;
+    }
+  } else {
+    if (cursor.x < shakeTurnX) {
+      shakeTurnX = cursor.x;
+      shakeTurnY = cursor.y;
+      shakeTurnAt = now;
+    } else if (cursor.x - shakeTurnX >= SHAKE_MIN_STROKE_PX) {
+      const spanX = cursor.x - shakeTurnX;
+      const spanY = Math.abs(cursor.y - shakeTurnY);
+      const strokeMs = now - shakeTurnAt;
+      if (strokeMs <= SHAKE_MAX_STROKE_MS && spanY <= spanX * 1.15) {
+        shakeReversals.push({ time: now, spanX });
+        shakeDir = 1;
+      } else {
+        shakeReversals.length = 0;
+        shakeDir = strokeMs <= SHAKE_MAX_STROKE_MS && spanY <= spanX * 1.15 ? 1 : 0;
+      }
+      shakeTurnX = cursor.x;
+      shakeTurnY = cursor.y;
+      shakeTurnAt = now;
+    }
+  }
+
+  if (shakeReversals.length >= SHAKE_REQUIRED_REVERSALS) {
+    const totalSpanX = shakeReversals.reduce((sum, r) => sum + r.spanX, 0);
+    if (totalSpanX >= SHAKE_MIN_TOTAL_SPAN_PX) {
+      resetShakeTracker();
+      setExpanded(true, 5500, false);
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function runEdgeSensorTick() {
@@ -332,6 +492,10 @@ function runEdgeSensorTick() {
   }
 
   if (!isExpanded) {
+    if (evaluateShakeToWake(cursor, now)) {
+      return;
+    }
+
     const rightEdge = workArea.x + workArea.width;
     const leftEdge = workArea.x;
 
@@ -362,7 +526,7 @@ function runEdgeSensorTick() {
     if (inVerticalBand && nearEdge) {
       if (edgeHoverSince === null) {
         edgeHoverSince =
-          currentPollIntervalMs === FAR_POLL_MS ? now - 40 : now;
+          currentPollIntervalMs >= SHAKE_IDLE_POLL_MS ? now - 40 : now;
         if (currentPollIntervalMs !== NEAR_POLL_MS) {
           isCursorNearEdgeZone = true;
           adjustSensorPollingRate();
@@ -379,6 +543,9 @@ function runEdgeSensorTick() {
 
   if (strictlyInsideCard) {
     hasPointerEnteredSinceExpand = true;
+    if (graceUntil > now + 900) {
+      graceUntil = now + 900;
+    }
   }
 
   if (isPinned || isModalOpen || !hasPointerEnteredSinceExpand || now < graceUntil) {
@@ -422,8 +589,12 @@ function adjustSensorPollingRate() {
   let desiredMs: number;
   if (isExpanded) {
     desiredMs = isPinned ? IDLE_PINNED_POLL_MS : NEAR_POLL_MS;
+  } else if (shakeToWake && Date.now() < shakeBurstUntil) {
+    desiredMs = SHAKE_BURST_POLL_MS;
+  } else if (isCursorNearEdgeZone) {
+    desiredMs = NEAR_POLL_MS;
   } else {
-    desiredMs = isCursorNearEdgeZone ? NEAR_POLL_MS : FAR_POLL_MS;
+    desiredMs = shakeToWake ? SHAKE_IDLE_POLL_MS : FAR_POLL_MS;
   }
 
   if (edgeTimer && currentPollIntervalMs === desiredMs) return;
@@ -459,6 +630,17 @@ function updateTrayMenu() {
         if (isPinned) {
           setExpanded(true, 1000);
         }
+        broadcastState();
+      },
+    },
+    {
+      label: '晃动鼠标呼出暂存架',
+      type: 'checkbox',
+      checked: shakeToWake,
+      click: (item) => {
+        shakeToWake = item.checked;
+        resetShakeTracker();
+        persistCurrentPrefs();
         broadcastState();
       },
     },
@@ -558,7 +740,10 @@ async function openPickerDialog(pickDirectories: boolean) {
 function buildSaveDialogFilters(defaultName: string): Electron.FileFilter[] {
   const ext = path.extname(defaultName).toLowerCase();
   if (ext === '.zip') return [{ name: 'ZIP 归档', extensions: ['zip'] }];
+  if (ext === '.pdf') return [{ name: 'PDF 文档', extensions: ['pdf'] }];
   if (ext === '.png') return [{ name: 'PNG 图片', extensions: ['png'] }];
+  if (ext === '.jpg' || ext === '.jpeg') return [{ name: 'JPEG 图片', extensions: ['jpg', 'jpeg'] }];
+  if (ext === '.webp') return [{ name: 'WebP 图片', extensions: ['webp'] }];
   if (ext === '.txt') return [{ name: '文本文件', extensions: ['txt'] }];
   if (ext.length > 1) {
     const clean = ext.slice(1);
@@ -585,6 +770,14 @@ function setupIpcHandlers() {
     persistCurrentPrefs();
     positionWindowOnEdge(false);
     setExpanded(true, 2500);
+    broadcastState();
+    return getCurrentState();
+  });
+
+  ipcMain.handle('shelf:set-shake-to-wake', (_event, enabled: boolean) => {
+    shakeToWake = Boolean(enabled);
+    resetShakeTracker();
+    persistCurrentPrefs();
     broadcastState();
     return getCurrentState();
   });
@@ -716,6 +909,150 @@ function setupIpcHandlers() {
         notifyMissingFiles(missing);
       }
       return packPathsToZip(requested, customName);
+    }
+  );
+
+  ipcMain.handle('shelf:read-image-buffer', async (_event, filePath: string) => {
+    graceUntil = Math.max(graceUntil, Date.now() + 2500);
+    const res = await readImageFileBuffer(filePath);
+    if (res.missing && filePath) {
+      notifyMissingFiles([filePath]);
+    }
+    return res;
+  });
+
+  ipcMain.handle(
+    'shelf:save-converted-image',
+    async (_event, payload: SaveConvertedImagePayload) => {
+      graceUntil = Math.max(graceUntil, Date.now() + 2500);
+      return saveConvertedImageToStaging(payload);
+    }
+  );
+
+  ipcMain.handle(
+    'shelf:merge-images-to-pdf',
+    async (_event, paths: string[], customName?: string) => {
+      graceUntil = Date.now() + 4000;
+      const requested = (Array.isArray(paths) ? paths : []).filter(Boolean);
+      const missing = requested.filter((p) => !fsSync.existsSync(p));
+      if (missing.length > 0) {
+        notifyMissingFiles(missing);
+      }
+      return mergeImagesToPdf(requested, customName);
+    }
+  );
+
+  ipcMain.handle('shelf:preview-file', async (_event, filePath: string) => {
+    graceUntil = Math.max(graceUntil, Date.now() + 2500);
+    const res = await readQuickLookPreview(filePath);
+    if (res.missing && filePath) {
+      notifyMissingFiles([filePath]);
+    }
+    return res;
+  });
+
+  ipcMain.handle(
+    'shelf:create-renamed-copy',
+    async (_event, sourcePath: string, newName: string) => {
+      graceUntil = Math.max(graceUntil, Date.now() + 3000);
+      if (!sourcePath || !fsSync.existsSync(sourcePath)) {
+        if (sourcePath) notifyMissingFiles([sourcePath]);
+        throw new Error('原文件已被移动或删除');
+      }
+      return createRenamedCopyInStaging(sourcePath, newName);
+    }
+  );
+
+  ipcMain.handle(
+    'shelf:show-item-context-menu',
+    async (
+      _event,
+      payload: ItemContextMenuPayload
+    ): Promise<ItemContextMenuAction> => {
+      if (!mainWindow || mainWindow.isDestroyed() || !payload) return null;
+      const win = mainWindow;
+      const multiCount = Math.max(1, payload.selectedCount || 1);
+      const revealLabel =
+        process.platform === 'darwin' ? '在访达中显示' : '在文件夹中显示';
+
+      return new Promise<ItemContextMenuAction>((resolve) => {
+        let chosen: ItemContextMenuAction = null;
+        let settled = false;
+        const finish = (action: ItemContextMenuAction) => {
+          if (settled) return;
+          settled = true;
+          isModalOpen = false;
+          graceUntil = Math.max(graceUntil, Date.now() + 1800);
+          resolve(action);
+        };
+
+        const template: Electron.MenuItemConstructorOptions[] = [
+          {
+            label: '快速预览 (Space)',
+            click: () => {
+              chosen = 'quick-look';
+            },
+          },
+          {
+            label: '打开',
+            click: () => {
+              chosen = 'open';
+            },
+          },
+          {
+            label: revealLabel,
+            click: () => {
+              chosen = 'reveal';
+            },
+          },
+          { type: 'separator' },
+          {
+            label: '重命名副本…',
+            enabled: !payload.isDirectory,
+            click: () => {
+              chosen = 'rename-copy';
+            },
+          },
+        ];
+
+        if (payload.isTempArtifact) {
+          template.push({
+            label: '存储到…',
+            click: () => {
+              chosen = 'save-as';
+            },
+          });
+        }
+
+        template.push(
+          {
+            label:
+              multiCount > 1
+                ? `复制 ${multiCount} 个项目到剪贴板`
+                : '复制到剪贴板 (Ctrl+C)',
+            click: () => {
+              chosen = 'copy';
+            },
+          },
+          { type: 'separator' },
+          {
+            label:
+              multiCount > 1 ? `移出所选的 ${multiCount} 项` : '移出暂存架',
+            click: () => {
+              chosen = 'remove';
+            },
+          }
+        );
+
+        const menu = Menu.buildFromTemplate(template);
+        isModalOpen = true;
+        menu.popup({
+          window: win,
+          callback: () => {
+            setImmediate(() => finish(chosen));
+          },
+        });
+      });
     }
   );
 
@@ -857,6 +1194,7 @@ if (!gotLock) {
     const prefs = loadPreferences();
     dockSide = prefs.dockSide;
     isPinned = prefs.isPinned;
+    shakeToWake = prefs.shakeToWake;
 
     setupIpcHandlers();
     registerShortcuts();
@@ -867,10 +1205,12 @@ if (!gotLock) {
     const pauseSensor = () => {
       isSystemSuspended = true;
       edgeHoverSince = null;
+      resetShakeTracker();
       adjustSensorPollingRate();
     };
     const resumeSensor = () => {
       isSystemSuspended = false;
+      resetShakeTracker();
       syncWindowMetrics();
       adjustSensorPollingRate();
     };

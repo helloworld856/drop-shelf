@@ -3,12 +3,16 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import archiver from 'archiver';
-import { app, clipboard, nativeImage, type NativeImage } from 'electron';
+import { app, BrowserWindow, clipboard, nativeImage, type NativeImage } from 'electron';
 import type {
   ClipboardPasteResult,
+  ImageBufferResult,
+  ImageOutputFormat,
+  QuickLookData,
+  SaveConvertedImagePayload,
   ShelfItem,
   TempArtifactKind,
 } from '../src/types/shelf';
@@ -17,8 +21,95 @@ import { createShelfIcon } from './iconHelper';
 const execFileAsync = promisify(execFile);
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico']);
+const PROCESSABLE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+};
+const OUTPUT_EXT_BY_FORMAT: Record<ImageOutputFormat, string> = {
+  jpeg: '.jpg',
+  png: '.png',
+  webp: '.webp',
+};
 const OPAQUE_PHOTO_EXTS = new Set(['.jpg', '.jpeg', '.bmp']);
-const STAGED_TEMP_EXTS = new Set(['.zip', '.png', '.txt']);
+const STAGED_TEMP_EXTS = new Set(['.zip', '.png', '.jpg', '.jpeg', '.webp', '.pdf', '.txt']);
+const MAX_PROCESSABLE_IMAGE_BYTES = 50 * 1024 * 1024;
+const MAX_QUICK_LOOK_IMAGE_BYTES = 24 * 1024 * 1024;
+const MAX_QUICK_LOOK_TEXT_BYTES = 32 * 1024;
+const MAX_RENAMED_COPY_BYTES = 512 * 1024 * 1024;
+const QUICK_LOOK_IMAGE_MIMES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.svg': 'image/svg+xml',
+};
+const QUICK_LOOK_TEXT_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.json',
+  '.jsonc',
+  '.csv',
+  '.tsv',
+  '.log',
+  '.xml',
+  '.yml',
+  '.yaml',
+  '.toml',
+  '.ini',
+  '.conf',
+  '.cfg',
+  '.env',
+  '.gitignore',
+  '.editorconfig',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.py',
+  '.rs',
+  '.go',
+  '.java',
+  '.kt',
+  '.swift',
+  '.c',
+  '.cpp',
+  '.h',
+  '.hpp',
+  '.cs',
+  '.html',
+  '.htm',
+  '.css',
+  '.scss',
+  '.less',
+  '.vue',
+  '.svelte',
+  '.sql',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.bat',
+  '.cmd',
+  '.ps1',
+]);
+const QUICK_LOOK_TEXT_NAMES = new Set([
+  'readme',
+  'license',
+  'dockerfile',
+  'makefile',
+  '.gitignore',
+  '.env',
+]);
 const ALREADY_COMPRESSED_EXTS = new Set([
   '.zip',
   '.7z',
@@ -145,16 +236,40 @@ function isInsideStagingDir(canonicalPath: string): boolean {
   return targetKey.startsWith(prefix);
 }
 
+function getRenamedCopiesDirPath(): string {
+  return path.join(getStagingDirPath(), 'copies');
+}
+
+function isInsideRenamedCopiesDir(canonicalPath: string): boolean {
+  const copiesKey = normalizePathKey(getRenamedCopiesDirPath());
+  const targetKey = normalizePathKey(canonicalPath);
+  const prefix = copiesKey.endsWith(path.sep) ? copiesKey : `${copiesKey}${path.sep}`;
+  return targetKey.startsWith(prefix);
+}
+
 function detectTempArtifactKind(
   canonicalPath: string,
   ext: string
 ): TempArtifactKind | undefined {
-  if (!STAGED_TEMP_EXTS.has(ext) || !isInsideStagingDir(canonicalPath)) {
+  if (!isInsideStagingDir(canonicalPath)) {
+    return undefined;
+  }
+  if (isInsideRenamedCopiesDir(canonicalPath)) {
+    return 'renamed-copy';
+  }
+  if (!STAGED_TEMP_EXTS.has(ext)) {
     return undefined;
   }
   if (ext === '.zip') return 'zip';
-  if (ext === '.png') return 'clipboard-image';
+  if (ext === '.pdf') return 'merged-pdf';
   if (ext === '.txt') return 'clipboard-text';
+  if (ext === '.png') {
+    const baseName = path.basename(canonicalPath);
+    return baseName.startsWith('截图-') ? 'clipboard-image' : 'converted-image';
+  }
+  if (ext === '.jpg' || ext === '.jpeg' || ext === '.webp') {
+    return 'converted-image';
+  }
   return undefined;
 }
 
@@ -477,7 +592,7 @@ export function getDragIconForPaths(filePaths: string[]): NativeImage {
 }
 
 /**
- * Cleans up temporary artifacts (.zip, .png, .txt) older than 24 hours from %TEMP%/DropShelf,
+ * Cleans up temporary artifacts older than 24 hours from %TEMP%/DropShelf (and renamed copies),
  * skipping any artifact currently staged on the user's shelf.
  */
 export async function cleanupStaleStagingArchives(): Promise<void> {
@@ -500,6 +615,41 @@ export async function cleanupStaleStagingArchives(): Promise<void> {
         }
       } catch {
         // Ignore locked or deleted files
+      }
+    }
+
+    const copiesRoot = getRenamedCopiesDirPath();
+    if (await fileExistsAsync(copiesRoot)) {
+      const slotDirs = await fsp.readdir(copiesRoot, { withFileTypes: true });
+      for (const slot of slotDirs) {
+        if (!slot.isDirectory()) continue;
+        const slotPath = path.join(copiesRoot, slot.name);
+        try {
+          const files = await fsp.readdir(slotPath, { withFileTypes: true });
+          let remaining = 0;
+          for (const f of files) {
+            const fullPath = path.join(slotPath, f.name);
+            if (!f.isFile()) {
+              remaining++;
+              continue;
+            }
+            if (protectedStagingKeys.has(normalizePathKey(fullPath))) {
+              remaining++;
+              continue;
+            }
+            const st = await fsp.stat(fullPath);
+            if (st.mtimeMs < cutoff) {
+              await fsp.unlink(fullPath);
+            } else {
+              remaining++;
+            }
+          }
+          if (remaining === 0) {
+            await fsp.rmdir(slotPath).catch(() => {});
+          }
+        } catch {
+          // Ignore locked slot directories
+        }
       }
     }
   } catch {
@@ -974,5 +1124,462 @@ export async function packPathsToZip(
     ...zipItem,
     isZipResult: true,
     tempKind: 'zip',
+  };
+}
+
+export async function readImageFileBuffer(rawPath: string): Promise<ImageBufferResult> {
+  if (!rawPath || typeof rawPath !== 'string') {
+    return { ok: false, error: '无效的图片路径' };
+  }
+
+  try {
+    const canonical = await resolveCanonicalPathAsync(rawPath);
+    const stat = await fsp.stat(canonical);
+    if (!stat.isFile()) {
+      return { ok: false, error: '所选项目不是图片文件' };
+    }
+    const ext = path.extname(canonical).toLowerCase();
+    const mimeType = IMAGE_MIME_BY_EXT[ext];
+    if (!PROCESSABLE_IMAGE_EXTS.has(ext) || !mimeType) {
+      return { ok: false, error: `暂不支持转换 ${ext || '该'} 格式` };
+    }
+    if (stat.size <= 0) {
+      return { ok: false, error: '图片文件为空' };
+    }
+    if (stat.size > MAX_PROCESSABLE_IMAGE_BYTES) {
+      return { ok: false, error: '单张图片超过 50 MB 上限' };
+    }
+
+    const buf = await fsp.readFile(canonical);
+    return {
+      ok: true,
+      bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      mimeType,
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return { ok: false, missing: true, error: '原图片已被移动或删除' };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '读取图片失败',
+    };
+  }
+}
+
+export async function saveConvertedImageToStaging(
+  payload: SaveConvertedImagePayload
+): Promise<ShelfItem> {
+  const extWithDot = OUTPUT_EXT_BY_FORMAT[payload.format];
+  if (!extWithDot) {
+    throw new Error('不支持的输出图片格式');
+  }
+
+  const rawBytes = payload.bytes instanceof Uint8Array
+    ? payload.bytes
+    : new Uint8Array(payload.bytes);
+  if (rawBytes.byteLength === 0) {
+    throw new Error('转换结果为空');
+  }
+
+  const stagingDir = await ensureStagingDirAsync();
+  const origStem = path.basename(payload.sourcePath || '', path.extname(payload.sourcePath || ''));
+  const cleanStem = sanitizeFileBaseName(origStem) || `图片-${formatTimestamp()}`;
+  const cleanSuffix = payload.suffix ? sanitizeFileBaseName(payload.suffix) : '';
+  const baseName = cleanSuffix ? `${cleanStem}${cleanSuffix}` : cleanStem;
+
+  const outputPath = await allocateUniqueStagingPathAsync(stagingDir, baseName, extWithDot);
+  await fsp.writeFile(outputPath, Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength));
+
+  protectedStagingKeys.add(normalizePathKey(outputPath));
+  const [item] = await inspectFilePaths([outputPath]);
+  if (!item) {
+    throw new Error('保存转换后的图片失败');
+  }
+
+  return {
+    ...item,
+    tempKind: 'converted-image',
+  };
+}
+
+export async function mergeImagesToPdf(
+  filePaths: string[],
+  customName?: string
+): Promise<ShelfItem> {
+  const imagePaths: string[] = [];
+  const seen = new Set<string>();
+
+  for (const p of filePaths) {
+    if (!p) continue;
+    try {
+      const canonical = await resolveCanonicalPathAsync(p);
+      const key = normalizePathKey(canonical);
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const stat = await fsp.stat(canonical);
+      if (!stat.isFile()) continue;
+      const ext = path.extname(canonical).toLowerCase();
+      if (!PROCESSABLE_IMAGE_EXTS.has(ext)) continue;
+      imagePaths.push(canonical);
+    } catch {
+      // Skip missing or unreadable paths
+    }
+  }
+
+  if (imagePaths.length === 0) {
+    throw new Error('没有可用于合并的有效图片');
+  }
+
+  const stagingDir = await ensureStagingDirAsync();
+  let cleanBase = sanitizeFileBaseName(customName || '', '.pdf');
+  if (!cleanBase) {
+    if (imagePaths.length === 1) {
+      const stem = path.basename(imagePaths[0], path.extname(imagePaths[0]));
+      cleanBase = sanitizeFileBaseName(stem, '.pdf') || `DropShelf-${formatTimestamp()}`;
+    } else {
+      cleanBase = `DropShelf-合并-${formatTimestamp()}`;
+    }
+  }
+
+  const outputPdfPath = await allocateUniqueStagingPathAsync(stagingDir, cleanBase, '.pdf');
+  const tempHtmlPath = path.join(stagingDir, `.pdf-build-${crypto.randomUUID()}.html`);
+
+  const pageBlocks = imagePaths
+    .map((imgPath) => {
+      const fileUrl = encodeXmlEntities(pathToFileURL(imgPath).href);
+      return `<div class="page"><img src="${fileUrl}" alt="" /></div>`;
+    })
+    .join('\n');
+
+  const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  @page { size: A4 portrait; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+  }
+  .page {
+    width: 210mm;
+    height: 297mm;
+    padding: 10mm;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    page-break-after: always;
+    break-after: page;
+  }
+  .page:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+  .page img {
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    display: block;
+  }
+</style>
+</head>
+<body>
+${pageBlocks}
+</body>
+</html>`;
+
+  let printWin: BrowserWindow | null = null;
+  try {
+    await fsp.writeFile(tempHtmlPath, html, 'utf8');
+
+    printWin = new BrowserWindow({
+      show: false,
+      width: 794,
+      height: 1123,
+      backgroundColor: '#ffffff',
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        javascript: false,
+      },
+    });
+
+    await printWin.loadFile(tempHtmlPath);
+
+    const pdfBuffer = await printWin.webContents.printToPDF({
+      pageSize: 'A4',
+      printBackground: true,
+      margins: { top: 0, bottom: 0, left: 0, right: 0 },
+      preferCSSPageSize: true,
+    });
+
+    await fsp.writeFile(outputPdfPath, pdfBuffer);
+  } catch (err) {
+    try {
+      if (fs.existsSync(outputPdfPath)) fs.unlinkSync(outputPdfPath);
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err instanceof Error ? err : new Error('合并 PDF 失败');
+  } finally {
+    if (printWin && !printWin.isDestroyed()) {
+      printWin.destroy();
+    }
+    fsp.unlink(tempHtmlPath).catch(() => {});
+  }
+
+  protectedStagingKeys.add(normalizePathKey(outputPdfPath));
+  const [pdfItem] = await inspectFilePaths([outputPdfPath]);
+  if (!pdfItem) {
+    throw new Error('生成 PDF 文档失败');
+  }
+
+  return {
+    ...pdfItem,
+    tempKind: 'merged-pdf',
+  };
+}
+
+export async function createRenamedCopyInStaging(
+  rawSourcePath: string,
+  rawNewName: string
+): Promise<ShelfItem> {
+  if (!rawSourcePath || typeof rawSourcePath !== 'string') {
+    throw new Error('无效的原文件路径');
+  }
+
+  const canonical = await resolveCanonicalPathAsync(rawSourcePath);
+  let stat: fs.Stats;
+  try {
+    stat = await fsp.stat(canonical);
+  } catch {
+    throw new Error('原文件已被移动或删除');
+  }
+
+  if (stat.isDirectory()) {
+    throw new Error('文件夹暂不支持生成重命名副本，可先归档为 ZIP');
+  }
+  if (stat.size > MAX_RENAMED_COPY_BYTES) {
+    throw new Error('文件超过 512 MB 上限，建议在文件夹中直接重命名');
+  }
+
+  const origExt = path.extname(canonical);
+  const cleanStem = sanitizeFileBaseName(rawNewName || '', origExt);
+  if (!cleanStem) {
+    throw new Error('请输入有效的新名称');
+  }
+
+  const finalFileName = `${cleanStem}${origExt}`;
+  const copiesRoot = getRenamedCopiesDirPath();
+  await fsp.mkdir(copiesRoot, { recursive: true });
+
+  let slotDir = '';
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const token = crypto.randomBytes(4).toString('hex');
+    const candidateDir = path.join(copiesRoot, token);
+    if (!(await fileExistsAsync(candidateDir))) {
+      slotDir = candidateDir;
+      break;
+    }
+  }
+  if (!slotDir) {
+    slotDir = path.join(copiesRoot, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`);
+  }
+
+  await fsp.mkdir(slotDir, { recursive: true });
+  const outputPath = path.join(slotDir, finalFileName);
+  await fsp.copyFile(canonical, outputPath);
+  const now = new Date();
+  await fsp.utimes(outputPath, now, now).catch(() => {});
+
+  protectedStagingKeys.add(normalizePathKey(outputPath));
+  const [item] = await inspectFilePaths([outputPath]);
+  if (!item) {
+    throw new Error('生成重命名副本失败');
+  }
+
+  return {
+    ...item,
+    tempKind: 'renamed-copy',
+  };
+}
+
+export async function readQuickLookPreview(rawPath: string): Promise<QuickLookData> {
+  if (!rawPath || typeof rawPath !== 'string') {
+    return {
+      ok: false,
+      kind: 'info',
+      name: '',
+      path: '',
+      ext: '',
+      size: 0,
+      mtimeMs: 0,
+      isDirectory: false,
+      error: '无效的文件路径',
+    };
+  }
+
+  let canonical: string;
+  let stat: fs.Stats;
+  try {
+    canonical = await resolveCanonicalPathAsync(rawPath);
+    stat = await fsp.stat(canonical);
+  } catch (err) {
+    const missing = (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+    return {
+      ok: false,
+      missing,
+      kind: 'info',
+      name: path.basename(rawPath),
+      path: rawPath,
+      ext: path.extname(rawPath).toLowerCase(),
+      size: 0,
+      mtimeMs: 0,
+      isDirectory: false,
+      error: missing ? '原文件已被移动或删除' : '无法读取该文件',
+    };
+  }
+
+  const name = path.basename(canonical) || canonical;
+  const isDirectory = stat.isDirectory();
+  const ext = isDirectory ? '' : path.extname(canonical).toLowerCase();
+
+  if (isDirectory) {
+    let childCount: number | undefined;
+    try {
+      const entries = await fsp.readdir(canonical);
+      childCount = entries.length;
+    } catch {
+      // Ignore restricted directory listing errors
+    }
+    return {
+      ok: true,
+      kind: 'info',
+      name,
+      path: canonical,
+      ext: '',
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      isDirectory: true,
+      childCount,
+    };
+  }
+
+  const imageMime = QUICK_LOOK_IMAGE_MIMES[ext];
+  if (imageMime && stat.size > 0 && stat.size <= MAX_QUICK_LOOK_IMAGE_BYTES) {
+    try {
+      const buf = await fsp.readFile(canonical);
+      return {
+        ok: true,
+        kind: 'image',
+        name,
+        path: canonical,
+        ext,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        isDirectory: false,
+        mimeType: imageMime,
+        imageBytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+      };
+    } catch {
+      // Fall through to info card
+    }
+  }
+
+  const lowerName = name.toLowerCase();
+  const isTextCandidate =
+    QUICK_LOOK_TEXT_EXTS.has(ext) ||
+    QUICK_LOOK_TEXT_NAMES.has(lowerName) ||
+    (!ext && stat.size > 0 && stat.size <= MAX_QUICK_LOOK_TEXT_BYTES);
+
+  if (isTextCandidate && stat.size >= 0) {
+    if (stat.size === 0) {
+      return {
+        ok: true,
+        kind: 'text',
+        name,
+        path: canonical,
+        ext,
+        size: 0,
+        mtimeMs: stat.mtimeMs,
+        isDirectory: false,
+        textContent: '',
+        truncated: false,
+      };
+    }
+
+    const toRead = Math.min(stat.size, MAX_QUICK_LOOK_TEXT_BYTES);
+    let fh: fsp.FileHandle | null = null;
+    try {
+      fh = await fsp.open(canonical, 'r');
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fh.read(buf, 0, toRead, 0);
+      const slice = buf.subarray(0, bytesRead);
+
+      const hasUtf16LeBom = bytesRead >= 2 && slice[0] === 0xff && slice[1] === 0xfe;
+      const hasUtf16BeBom = bytesRead >= 2 && slice[0] === 0xfe && slice[1] === 0xff;
+
+      let looksBinary = false;
+      if (!hasUtf16LeBom && !hasUtf16BeBom) {
+        const probeLen = Math.min(bytesRead, 2048);
+        for (let i = 0; i < probeLen; i++) {
+          if (slice[i] === 0x00) {
+            looksBinary = true;
+            break;
+          }
+        }
+      }
+
+      if (!looksBinary) {
+        const encoding = hasUtf16LeBom
+          ? 'utf-16le'
+          : hasUtf16BeBom
+            ? 'utf-16be'
+            : 'utf-8';
+        let textContent = new TextDecoder(encoding, { fatal: false }).decode(slice);
+        const truncated = stat.size > bytesRead;
+        if (truncated && textContent.endsWith('\uFFFD')) {
+          textContent = textContent.slice(0, -1);
+        }
+        return {
+          ok: true,
+          kind: 'text',
+          name,
+          path: canonical,
+          ext,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          isDirectory: false,
+          textContent,
+          truncated,
+        };
+      }
+    } catch {
+      // Fall through to info card
+    } finally {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    kind: 'info',
+    name,
+    path: canonical,
+    ext,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    isDirectory: false,
   };
 }
