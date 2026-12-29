@@ -988,18 +988,19 @@ export async function packPathsToZip(
   customName?: string
 ): Promise<ShelfItem> {
   const existingInputs: Array<{ path: string; isDirectory: boolean }> = [];
-  const seen = new Set<string>();
+  const seenRaw = new Set<string>();
+  const seenCanonical = new Set<string>();
 
   for (const p of filePaths) {
     if (!p) continue;
-    const key = normalizePathKey(p);
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const rawKey = normalizePathKey(p);
+    if (seenRaw.has(rawKey)) continue;
+    seenRaw.add(rawKey);
     try {
       const canonical = await resolveCanonicalPathAsync(p);
       const canonicalKey = normalizePathKey(canonical);
-      if (seen.has(canonicalKey)) continue;
-      seen.add(canonicalKey);
+      if (seenCanonical.has(canonicalKey)) continue;
+      seenCanonical.add(canonicalKey);
       const st = await fsp.stat(canonical);
       existingInputs.push({ path: canonical, isDirectory: st.isDirectory() });
     } catch {

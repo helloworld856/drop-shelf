@@ -1,7 +1,7 @@
 # DropShelf 项目开发交接文档 (Handoff Guide)
 
 > **更新时间**：2026-12-29  
-> **当前最新版本**：`v0.3.0`  
+> **当前最新版本**：`v0.3.1`  
 > **远端仓库**：https://github.com/helloworld856/drop-shelf
 
 ---
@@ -106,6 +106,9 @@ drop-shelf/
   - 晃动鼠标召唤（Shake-to-Wake 自适应双档采样，托盘与 `...` 菜单可开关）
   - 空格键快速预览（Quick Look + `↑`/`↓` 连续预览，Blob URL 即时释放 + 32KB 有界文本读取）
   - 卡片原生右键上下文菜单 + “重命名副本”（`%TEMP%/DropShelf/copies/<slot>/` 独立槽位保证干净文件名且不动原文件）
+- **`v0.3.1`**：安装包打包与归档修复专项
+  - 将纯 JS 的 `archiver` 及其依赖树由 Vite 直接内联打包进 `dist-electron/main.js`（并在 `electron-builder` 中排除冗余 `node_modules`），彻底根除 `electron-builder@25.1.8` 漏收传递依赖 `archiver-utils` 导致安装包启动报 `Cannot find module 'archiver-utils'` 的问题。
+  - 修复 `packPathsToZip` 中原始路径与 `realpath` 共用同一去重 `Set` 导致普通路径在归档校验时被误跳过的隐患。
 
 后续可选演进方向（按需开启）：
 - **开机自启开关**：在托盘菜单或 `...` 菜单提供 `app.setLoginItemSettings` 一键开机静默驻留开关。
