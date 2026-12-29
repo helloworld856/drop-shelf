@@ -1,6 +1,6 @@
 {
   "name": "drop-shelf",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "A magnetic screen-edge file drop shelf with Apple HIG frosted glass UI and instant one-click ZIP archiving.",
   "main": "dist-electron/main.js",
   "author": "helloworld856",
