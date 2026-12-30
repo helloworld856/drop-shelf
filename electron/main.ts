@@ -23,6 +23,7 @@ import type {
   ItemContextMenuAction,
   ItemContextMenuPayload,
   SaveConvertedImagePayload,
+  ShelfPreference,
   ShelfState,
 } from '../src/types/shelf';
 import { createShelfIcon } from './iconHelper';
@@ -41,6 +42,7 @@ import {
   trimFileServiceCaches,
 } from './fileService';
 import { loadPreferences, savePreferences } from './store';
+import { changeLoginSettings, loginAvailable, readLoginSettings } from './login';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -69,6 +71,7 @@ const SHAKE_MIN_STROKE_PX = 38;
 const SHAKE_MIN_TOTAL_SPAN_PX = 155;
 const SHAKE_REQUIRED_REVERSALS = 3;
 const SHAKE_WAKE_COOLDOWN_MS = 950;
+const CAPTURE_HOTKEY = 'Alt+V';
 
 // Lightweight local-first engine tuning:
 // On Windows, software 2D Skia compositing on this small 372x588 overlay saves ~135 MB of private D3D11
@@ -113,6 +116,13 @@ let dockSide: DockSide = 'right';
 let isPinned = false;
 let isExpanded = true;
 let shakeToWake = true;
+let showEdgeHandle = true;
+let sensorsPaused = false;
+let openAtLogin = false;
+let captureEnabled = false;
+let captureError: string | undefined;
+let interactionActive = false;
+let startingHidden = false;
 let activeHotkey = 'Alt+S';
 let isModalOpen = false;
 let hasPointerEnteredSinceExpand = false;
@@ -146,11 +156,18 @@ function getCurrentState(): ShelfState {
     isExpanded,
     shakeToWake,
     hotkey: activeHotkey,
+    openAtLogin,
+    loginAvailable,
+    captureEnabled,
+    captureHotkey: CAPTURE_HOTKEY,
+    captureError,
+    showEdgeHandle,
+    sensorsPaused,
   };
 }
 
 function persistCurrentPrefs() {
-  savePreferences({ dockSide, isPinned, shakeToWake });
+  savePreferences({ dockSide, isPinned, shakeToWake, captureEnabled, showEdgeHandle });
 }
 
 function broadcastState() {
@@ -329,6 +346,7 @@ function setExpanded(
     mainWindow.showInactive();
   } else {
     lastCollapsedAt = Date.now();
+    interactionActive = false;
     wasCursorInsideWindow = false;
     mainWindow.setIgnoreMouseEvents(true);
     scheduleIdleMemoryTrim();
@@ -548,7 +566,7 @@ function runEdgeSensorTick() {
     }
   }
 
-  if (isPinned || isModalOpen || !hasPointerEnteredSinceExpand || now < graceUntil) {
+  if (isPinned || isModalOpen || interactionActive || !hasPointerEnteredSinceExpand || now < graceUntil) {
     outsideSince = null;
     return;
   }
@@ -578,7 +596,7 @@ function runEdgeSensorTick() {
 }
 
 function adjustSensorPollingRate() {
-  if (isSystemSuspended) {
+  if (isSystemSuspended || (sensorsPaused && !isExpanded)) {
     if (edgeTimer) {
       clearInterval(edgeTimer);
       edgeTimer = null;
@@ -601,6 +619,75 @@ function adjustSensorPollingRate() {
   currentPollIntervalMs = desiredMs;
   if (edgeTimer) clearInterval(edgeTimer);
   edgeTimer = setInterval(runEdgeSensorTick, currentPollIntervalMs);
+}
+
+function toggleCaptureShortcut(enabled: boolean): FileActionResult {
+  captureError = undefined;
+  if (captureEnabled === enabled) return { ok: true };
+  try {
+    if (enabled) {
+      const registered = globalShortcut.register(CAPTURE_HOTKEY, () => {
+        // Read only on an explicit shortcut. Never focus the window or synthesize paste
+        // into a focused editor, including DropShelf's own rename field.
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.webContents.send('shelf:capture-clipboard');
+      });
+      if (!registered) {
+        captureError = CAPTURE_HOTKEY + ' 已被占用，请释放后重试';
+        return { ok: false, error: captureError };
+      }
+    } else {
+      globalShortcut.unregister(CAPTURE_HOTKEY);
+    }
+    captureEnabled = enabled;
+    return { ok: true };
+  } catch {
+    captureError = '无法更改全局快捷键 ' + CAPTURE_HOTKEY;
+    return { ok: false, error: captureError };
+  }
+}
+
+function setPreference(key: ShelfPreference, enabled: boolean): FileActionResult {
+  let result: FileActionResult = { ok: true };
+  if (typeof enabled !== 'boolean') return { ok: false, error: '无效的设置' };
+  switch (key) {
+    case 'openAtLogin':
+      result = changeLoginSettings(enabled);
+      openAtLogin = readLoginSettings().openAtLogin;
+      break;
+    case 'captureEnabled':
+      result = toggleCaptureShortcut(enabled);
+      if (result.ok) persistCurrentPrefs();
+      break;
+    case 'showEdgeHandle':
+      showEdgeHandle = enabled;
+      persistCurrentPrefs();
+      break;
+    case 'sensorsPaused':
+      // Temporary pause for presentations and games. Hotkeys and tray remain usable.
+      sensorsPaused = enabled;
+      edgeHoverSince = null;
+      resetShakeTracker();
+      break;
+    default:
+      return { ok: false, error: '未知的设置' };
+  }
+  broadcastState();
+  return result;
+}
+
+function trayToggle(
+  key: ShelfPreference, label: string, checked: boolean, enabled = true
+): Electron.MenuItemConstructorOptions {
+  return {
+    type: 'checkbox', label, checked, enabled,
+    click: (item) => {
+      const result = setPreference(key, item.checked);
+      if (!result.ok && result.error) {
+        void dialog.showMessageBox({ type: 'warning', title: 'DropShelf', message: result.error });
+      }
+    },
+  };
 }
 
 function updateTrayMenu() {
@@ -644,6 +731,11 @@ function updateTrayMenu() {
         broadcastState();
       },
     },
+    trayToggle('showEdgeHandle', '收起时显示边缘指示条', showEdgeHandle),
+    trayToggle('sensorsPaused', '暂停贴边与晃动呼出', sensorsPaused),
+    { type: 'separator' },
+    trayToggle('openAtLogin', '开机自动启动（静默）', openAtLogin, loginAvailable),
+    trayToggle('captureEnabled', '全局暂存剪贴板 (' + CAPTURE_HOTKEY + ')', captureEnabled),
     { type: 'separator' },
     {
       label: '停靠在屏幕右侧',
@@ -754,6 +846,13 @@ function buildSaveDialogFilters(defaultName: string): Electron.FileFilter[] {
 
 function setupIpcHandlers() {
   ipcMain.handle('shelf:get-state', () => getCurrentState());
+  ipcMain.handle('shelf:set-preference', (_event, key: ShelfPreference, enabled: boolean) =>
+    setPreference(key, enabled)
+  );
+  ipcMain.on('shelf:interaction-active', (_event, active: boolean) => {
+    interactionActive = isExpanded && active === true;
+    outsideSince = null;
+  });
 
   ipcMain.handle('shelf:set-pinned', (_event, pinned: boolean) => {
     isPinned = Boolean(pinned);
@@ -816,8 +915,12 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle('shelf:paste-clipboard', async () => {
-    graceUntil = Math.max(graceUntil, Date.now() + 2500);
-    return pasteFromClipboard();
+    if (isExpanded) graceUntil = Math.max(graceUntil, Date.now() + 2500);
+    try {
+      return await pasteFromClipboard();
+    } finally {
+      if (!isExpanded) scheduleIdleMemoryTrim();
+    }
   });
 
   ipcMain.handle(
@@ -1015,6 +1118,16 @@ function setupIpcHandlers() {
           },
         ];
 
+        if (multiCount > 1) {
+          template.push({
+            label: '批量重命名副本…',
+            enabled: payload.canBatchRename,
+            click: () => {
+              chosen = 'batch-rename';
+            },
+          });
+        }
+
         if (payload.isTempArtifact) {
           template.push({
             label: '存储到…',
@@ -1131,6 +1244,7 @@ function createWindow() {
     : path.join(__dirname, 'preload.js');
 
   mainWindow = new BrowserWindow({
+    show: !startingHidden,
     width: WINDOW_WIDTH,
     height: WINDOW_HEIGHT,
     frame: false,
@@ -1159,6 +1273,18 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   mainWindow.setAlwaysOnTop(true, 'screen-saver');
+  if (startingHidden) {
+    mainWindow.setIgnoreMouseEvents(true);
+    mainWindow.once('ready-to-show', () => {
+      startingHidden = false;
+      if (!mainWindow || mainWindow.isDestroyed() || isExpanded) return;
+      mainWindow.showInactive();
+      scheduleIdleMemoryTrim();
+    });
+  }
+  mainWindow.webContents.on('did-start-loading', () => {
+    interactionActive = false;
+  });
   positionWindowOnEdge(true);
   mainWindow.on('moved', syncWindowMetrics);
   mainWindow.on('resized', syncWindowMetrics);
@@ -1186,7 +1312,8 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    if (argv.includes('--hidden')) return;
     setExpanded(true, 4500, true);
   });
 
@@ -1195,9 +1322,15 @@ if (!gotLock) {
     dockSide = prefs.dockSide;
     isPinned = prefs.isPinned;
     shakeToWake = prefs.shakeToWake;
+    showEdgeHandle = prefs.showEdgeHandle;
+    const login = readLoginSettings();
+    openAtLogin = login.openAtLogin;
+    startingHidden = process.argv.includes('--hidden') || login.launchedAtLogin;
+    isExpanded = !startingHidden;
 
     setupIpcHandlers();
     registerShortcuts();
+    if (prefs.captureEnabled) toggleCaptureShortcut(true);
     createWindow();
     setupTray();
     adjustSensorPollingRate();
@@ -1226,6 +1359,7 @@ if (!gotLock) {
 }
 
 app.on('activate', () => {
+  if (startingHidden) return;
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
   } else {

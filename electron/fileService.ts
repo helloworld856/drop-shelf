@@ -17,6 +17,7 @@ import type {
   TempArtifactKind,
 } from '../src/types/shelf';
 import { createShelfIcon } from './iconHelper';
+import { sanitizeFileBaseName } from '../src/utils/fileNames';
 
 const execFileAsync = promisify(execFile);
 
@@ -138,7 +139,6 @@ const ALREADY_COMPRESSED_EXTS = new Set([
   '.xlsx',
   '.pptx',
 ]);
-const WIN_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
 const STALE_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const INSPECT_CONCURRENCY = 6;
@@ -283,22 +283,6 @@ function formatTimestamp(date = new Date()): string {
     String(date.getMinutes()).padStart(2, '0'),
     String(date.getSeconds()).padStart(2, '0'),
   ].join('');
-}
-
-function sanitizeFileBaseName(rawName: string, stripExt?: string): string {
-  let cleaned = rawName
-    .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
-    .replace(/\s+/g, ' ')
-    .replace(/[. ]+$/g, '');
-
-  if (stripExt && cleaned.toLowerCase().endsWith(stripExt.toLowerCase())) {
-    cleaned = cleaned.slice(0, -stripExt.length).replace(/[. ]+$/g, '');
-  }
-  if (WIN_RESERVED_NAMES.test(cleaned)) {
-    cleaned = `_${cleaned}`;
-  }
-  return cleaned;
 }
 
 async function fileExistsAsync(targetPath: string): Promise<boolean> {

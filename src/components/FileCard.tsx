@@ -12,6 +12,8 @@ interface FileCardProps {
   onToggleSelect: (id: string, shiftKey: boolean) => void;
   onRemove: (id: string) => void;
   onDragStartItem: (e: React.DragEvent, item: ShelfItem) => void;
+  onReorder?: (e: React.PointerEvent<HTMLButtonElement>, id: string) => void;
+  onNudge: (id: string, direction: number) => void;
   onCopy: (path: string) => void;
   onReveal: (path: string) => void;
   onOpen: (path: string) => void;
@@ -38,6 +40,8 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
     onToggleSelect,
     onRemove,
     onDragStartItem,
+    onReorder,
+    onNudge,
     onCopy,
     onReveal,
     onOpen,
@@ -63,8 +67,12 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
 
     return (
       <div
+        data-shelf-id={item.id}
         draggable
-        onDragStart={(e) => onDragStartItem(e, item)}
+        onDragStart={(e) => {
+          if (e.currentTarget.dataset.moving) e.preventDefault();
+          else onDragStartItem(e, item);
+        }}
         onClick={(e) => onToggleSelect(item.id, e.shiftKey)}
         onDoubleClick={() => onOpen(item.path)}
         onContextMenu={(e) => {
@@ -78,6 +86,27 @@ export const FileCard: React.FC<FileCardProps> = React.memo(
         } group relative flex items-center gap-2.5 px-2.5 py-2 rounded-[13px] transition-colors duration-150 cursor-grab active:cursor-grabbing ${rowClasses}`}
       >
         <AppleFileMiniature item={item} />
+        {onReorder && (
+          <button
+            type="button" draggable={false}
+            title="拖动调整顺序 · ↑↓ 移动"
+            aria-label={`调整 ${item.name} 的顺序`}
+            onPointerDown={(e) => onReorder(e, item.id)}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+              e.preventDefault();
+              e.stopPropagation();
+              onNudge(item.id, e.key === 'ArrowUp' ? -1 : 1);
+              const button = e.currentTarget;
+              requestAnimationFrame(() => button.scrollIntoView({ block: 'nearest' }));
+            }}
+            className={`shelf-grip absolute left-0.5 top-1/2 -translate-y-1/2 w-[18px] h-7 rounded-md shadow-sm flex items-center justify-center touch-none cursor-grab active:cursor-grabbing opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity hover:text-[#007AFF] ${
+              isDark ? 'bg-[#48484A] text-[#D1D1D6]' : 'bg-white text-[#6E6E73]'
+            }`}
+          />
+        )}
 
         <div className="min-w-0 flex-1 pr-1">
           <div className="flex items-center gap-1.5">

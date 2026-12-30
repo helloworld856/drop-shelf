@@ -54,6 +54,8 @@ const api: DropShelfAPI = {
   setDockSide: (side: DockSide) => ipcRenderer.invoke('shelf:set-dock-side', side),
   setShakeToWake: (enabled: boolean) =>
     ipcRenderer.invoke('shelf:set-shake-to-wake', enabled),
+  setPreference: (key, enabled) => ipcRenderer.invoke('shelf:set-preference', key, enabled),
+  setInteractionActive: (active) => ipcRenderer.send('shelf:interaction-active', active),
   setExpanded: (expanded: boolean) => ipcRenderer.invoke('shelf:set-expanded', expanded),
   quitApp: () => ipcRenderer.send('shelf:quit'),
   onStateChanged: (callback: (state: ShelfState) => void) => {
@@ -69,6 +71,11 @@ const api: DropShelfAPI = {
     return () => {
       ipcRenderer.removeListener('shelf:cursor-left', handler);
     };
+  },
+  onCaptureClipboard: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('shelf:capture-clipboard', handler);
+    return () => ipcRenderer.removeListener('shelf:capture-clipboard', handler);
   },
   onFilesMissing: (callback: (missingPaths: string[]) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, paths: string[]) => callback(paths);

@@ -46,7 +46,16 @@ export interface ShelfState {
   isExpanded: boolean;
   shakeToWake: boolean;
   hotkey: string;
+  openAtLogin: boolean;
+  loginAvailable: boolean;
+  captureEnabled: boolean;
+  captureHotkey: string;
+  captureError?: string;
+  showEdgeHandle: boolean;
+  sensorsPaused: boolean;
 }
+
+export type ShelfPreference = 'openAtLogin' | 'captureEnabled' | 'showEdgeHandle' | 'sensorsPaused';
 
 export type QuickLookKind = 'image' | 'text' | 'info';
 
@@ -75,6 +84,7 @@ export interface ItemContextMenuPayload {
   isDirectory: boolean;
   isTempArtifact: boolean;
   selectedCount: number;
+  canBatchRename: boolean;
 }
 
 export type ItemContextMenuAction =
@@ -82,6 +92,7 @@ export type ItemContextMenuAction =
   | 'open'
   | 'reveal'
   | 'rename-copy'
+  | 'batch-rename'
   | 'save-as'
   | 'copy'
   | 'remove'
@@ -131,10 +142,13 @@ export interface DropShelfAPI {
   setPinned: (pinned: boolean) => Promise<ShelfState>;
   setDockSide: (side: DockSide) => Promise<ShelfState>;
   setShakeToWake: (enabled: boolean) => Promise<ShelfState>;
+  setPreference: (key: ShelfPreference, enabled: boolean) => Promise<FileActionResult>;
+  setInteractionActive: (active: boolean) => void;
   setExpanded: (expanded: boolean) => Promise<ShelfState>;
   quitApp: () => void;
   onStateChanged: (callback: (state: ShelfState) => void) => () => void;
   onCursorLeftWindow: (callback: () => void) => () => void;
+  onCaptureClipboard: (callback: () => void) => () => void;
   onFilesMissing: (callback: (missingPaths: string[]) => void) => () => void;
   onDragOutCompleted: (callback: (draggedPaths: string[]) => void) => () => void;
 }

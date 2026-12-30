@@ -1,6 +1,6 @@
 {
   "name": "drop-shelf",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "A magnetic screen-edge file drop shelf with Apple HIG frosted glass UI and instant one-click ZIP archiving.",
   "main": "dist-electron/main.js",
   "author": "helloworld856",
@@ -32,6 +32,7 @@
     "build:mac": "npm run compile && electron-builder --mac --arm64 --x64 --publish never",
     "build:dir": "npm run compile && electron-builder --dir --publish never",
     "typecheck": "tsc --noEmit",
+    "test": "tsc -p tests && node --test dist-tests/tests/shelf.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -21,10 +21,15 @@ import type {
   ImageCompressionPreset,
   ImageOutputFormat,
   ShelfItem,
+  ShelfPreference,
   ShelfState,
 } from './types/shelf';
 import { FileCard } from './components/FileCard';
 import { QuickLookModal } from './components/QuickLookModal';
+import { emptyList, shelfReducer } from './utils/shelfList';
+import { RenameSheet } from './components/RenameSheet';
+import { ShelfMenu } from './components/ShelfMenu';
+import { useRowReorder } from './hooks/useRowReorder';
 import { formatBytes } from './utils/format';
 import {
   convertImageBytes,
@@ -33,6 +38,7 @@ import {
   OUTPUT_LABEL_BY_FORMAT,
 } from './utils/imageProcessor';
 
+const ADDED_AT_KEY = 'dropshelf-added-at';
 const STAGED_STORAGE_KEY = 'dropshelf-staged-paths';
 const THEME_STORAGE_KEY = 'dropshelf-theme';
 const CLEAR_AFTER_ZIP_KEY = 'dropshelf-clear-after-zip';
@@ -42,6 +48,8 @@ const COLLAPSE_UNMOUNT_DELAY_MS = 320;
 interface ToastMessage {
   text: string;
   isWarning?: boolean;
+  undo?: boolean;
+  capture?: boolean;
 }
 
 function pathKey(p: string): string {
@@ -68,12 +76,18 @@ export const App: React.FC = () => {
   const [shelfState, setShelfState] = useState<ShelfState>({
     dockSide: 'right',
     isPinned: false,
-    isExpanded: true,
+    isExpanded: false,
     shakeToWake: true,
     hotkey: 'Alt+S',
+    captureHotkey: 'Alt+V',
+    captureEnabled: false,
+    loginAvailable: false,
+    openAtLogin: false,
+    showEdgeHandle: false,
+    sensorsPaused: false,
   });
-  const [keepMountedDuringCollapse, setKeepMountedDuringCollapse] = useState(true);
-  const [slideOpen, setSlideOpen] = useState(true);
+  const [keepMountedDuringCollapse, setKeepMountedDuringCollapse] = useState(false);
+  const [slideOpen, setSlideOpen] = useState(false);
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -84,9 +98,9 @@ export const App: React.FC = () => {
     }
     return false;
   });
-  const [items, setItems] = useState<ShelfItem[]>([]);
+  const [{ items, selectedIds, anchor, history }, dispatch] = useReducer(shelfReducer, emptyList);
   const [hasHydratedItems, setHasHydratedItems] = useState(false);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const undoPending = useRef(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [isPacking, setIsPacking] = useState(false);
   const [isProcessingImages, setIsProcessingImages] = useState(false);
@@ -103,20 +117,19 @@ export const App: React.FC = () => {
   const [imageFormat, setImageFormat] = useState<ImageOutputFormat>('jpeg');
   const [imagePreset, setImagePreset] = useState<ImageCompressionPreset>('balanced');
   const [quickLookItem, setQuickLookItem] = useState<ShelfItem | null>(null);
-  const [renameTarget, setRenameTarget] = useState<ShelfItem | null>(null);
-  const [renameInput, setRenameInput] = useState('');
-  const [isRenamingCopy, setIsRenamingCopy] = useState(false);
+  const [renameTargets, setRenameTargets] = useState<ShelfItem[] | null>(null);
+  const [renameProgress, setRenameProgress] = useState(0);
+  const isRenamingCopy = renameProgress > 0;
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const imageToolsRef = useRef<HTMLDivElement>(null);
-  const renameInputRef = useRef<HTMLInputElement>(null);
+  const { listRef, startReorder, cancelReorder, reordering } = useRowReorder(dispatch);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isOutboundDragRef = useRef(false);
   const outboundTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isPastingRef = useRef(false);
   const dragDepthRef = useRef(0);
-  const lastSelectedIdRef = useRef<string | null>(null);
   const lastPersistedJsonRef = useRef<string | null>(null);
 
   // Unmount the heavy sheet DOM (images, SVGs, layout tree) 320ms after collapsing into the background,
@@ -177,38 +190,20 @@ export const App: React.FC = () => {
     }
   }, [items, quickLookItem]);
 
+  // Suspend automatic collapse only while a sheet or a pointer gesture needs it.
+  const holdingOpen = Boolean(renameTargets || quickLookItem || showMoreMenu || showImageTools || reordering);
   useEffect(() => {
-    if (!renameTarget) return;
-    const raf = requestAnimationFrame(() => {
-      renameInputRef.current?.focus();
-      renameInputRef.current?.select();
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [renameTarget]);
+    window.dropShelf?.setInteractionActive(holdingOpen);
+    return () => { if (holdingOpen) window.dropShelf?.setInteractionActive(false); };
+  }, [holdingOpen]);
 
-  // Snapshot latest state for stable callbacks so FileCard React.memo stays O(1) on selection toggles
-  const latestRef = useRef({
-    items,
-    selectedIds,
-    targetItemsForAction,
-    isPinned: shelfState.isPinned,
-    showMoreMenu,
-    showImageTools,
-    quickLookItem,
-    renameTarget,
-    autoRemoveOnDragOut,
-  });
-  latestRef.current = {
-    items,
-    selectedIds,
-    targetItemsForAction,
-    isPinned: shelfState.isPinned,
-    showMoreMenu,
-    showImageTools,
-    quickLookItem,
-    renameTarget,
-    autoRemoveOnDragOut,
+  const current = {
+    items, selectedIds, anchor, targetItemsForAction, lastRemoval: history[0],
+    isPinned: shelfState.isPinned, showMoreMenu, showImageTools, quickLookItem,
+    renameTargets, isRenamingCopy, reordering, autoRemoveOnDragOut,
   };
+  const latestRef = useRef(current);
+  latestRef.current = current;
 
   const toggleTheme = () => {
     setIsDark((prev) => {
@@ -253,16 +248,50 @@ export const App: React.FC = () => {
       .then(setShelfState);
   };
 
-  const showToast = useCallback((text: string, isWarning = false) => {
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-    }
-    setToast({ text, isWarning });
+  const showToast = useCallback((
+    text: string, isWarning = false, options: Pick<ToastMessage, 'undo' | 'capture'> = {}
+  ) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ text, isWarning, ...options });
     toastTimerRef.current = setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 2400);
+    }, options.undo ? 4800 : 2400);
   }, []);
+
+  const updatePreference = async (key: ShelfPreference, enabled: boolean) => {
+    try {
+      const result = await window.dropShelf.setPreference(key, enabled);
+      if (!result.ok) showToast(result.error || '设置失败', true);
+    } catch {
+      showToast('无法保存设置', true);
+    }
+  };
+
+  const removeRows = useCallback((ids: Set<string>, message?: string) => {
+    if (!ids.size) return;
+    dispatch({ type: 'remove', ids });
+    showToast(message || `已移出 ${ids.size} 项`, false, { undo: true });
+  }, [showToast]);
+
+  const undoRemoval = useCallback(async () => {
+    const removal = latestRef.current.lastRemoval;
+    if (!removal || undoPending.current) return;
+    undoPending.current = true;
+    try {
+      const inspected = await window.dropShelf.inspectFiles(removal.rows.map((i) => i.path));
+      if (latestRef.current.lastRemoval !== removal) return;
+      dispatch({ type: 'undo', removal, inspected });
+      const missing = removal.rows.length - inspected.length;
+      showToast(missing
+        ? `已恢复 ${inspected.length} 项，跳过 ${missing} 个失效项目`
+        : `已恢复 ${inspected.length} 项`, missing > 0);
+    } catch {
+      showToast('恢复失败，请重试', true, { undo: true });
+    } finally {
+      undoPending.current = false;
+    }
+  }, [showToast]);
 
   useEffect(() => {
     return () => {
@@ -287,7 +316,7 @@ export const App: React.FC = () => {
   const mergeIncomingItems = useCallback(
     (
       incoming: ShelfItem[],
-      options?: { customToast?: string; notifyDuplicate?: boolean }
+      options?: { customToast?: string; notifyDuplicate?: boolean; capture?: boolean }
     ): number => {
       if (incoming.length === 0) return 0;
       const existingIds = new Set(latestRef.current.items.map((i) => i.id));
@@ -300,30 +329,26 @@ export const App: React.FC = () => {
       }
 
       if (newUnique.length > 0) {
-        setItems((prev) => {
-          const prevIds = new Set(prev.map((i) => i.id));
-          const filteredNew = newUnique.filter((i) => !prevIds.has(i.id));
-          return filteredNew.length > 0 ? [...filteredNew, ...prev] : prev;
-        });
-        showToast(options?.customToast || `已暂存 ${newUnique.length} 个项目`);
+        dispatch({ type: 'add', items: newUnique, time: Date.now() });
+        showToast(options?.customToast || `已暂存 ${newUnique.length} 个项目`, false, { capture: options?.capture });
         return newUnique.length;
       }
 
       if (options?.notifyDuplicate) {
-        showToast('该项目已在暂存架中');
+        showToast('该项目已在暂存架中', false, { capture: options.capture });
       }
       return 0;
     },
     [showToast]
   );
 
-  const handlePasteFromMain = useCallback(async () => {
+  const handlePasteFromMain = useCallback(async (capture = false) => {
     if (!window.dropShelf || isPastingRef.current) return;
     isPastingRef.current = true;
     try {
       const res = await window.dropShelf.pasteClipboard();
       if (!res.ok || res.items.length === 0) {
-        showToast(res.error || '剪贴板中暂无可暂存内容', true);
+        showToast(res.error || '剪贴板中暂无可暂存内容', true, { capture });
         return;
       }
       const label =
@@ -335,10 +360,11 @@ export const App: React.FC = () => {
 
       mergeIncomingItems(res.items, {
         customToast: label,
+        capture,
         notifyDuplicate: true,
       });
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '读取剪贴板失败', true);
+      showToast(err instanceof Error ? err.message : '读取剪贴板失败', true, { capture });
     } finally {
       isPastingRef.current = false;
     }
@@ -393,7 +419,8 @@ export const App: React.FC = () => {
         setShowMoreMenu(false);
         setShowImageTools(false);
         setQuickLookItem(null);
-        setRenameTarget(null);
+        setRenameTargets(null);
+        cancelReorder();
       }
     });
 
@@ -402,82 +429,70 @@ export const App: React.FC = () => {
       clearOutboundDragLock();
     });
 
+    const unsubCapture = window.dropShelf.onCaptureClipboard(() => {
+      void handlePasteFromMain(true);
+    });
+
     const unsubMissing = window.dropShelf.onFilesMissing((missingPaths) => {
-      if (!missingPaths || missingPaths.length === 0) return;
-      const missingKeys = new Set(missingPaths.map(pathKey));
-      setItems((prev) => {
-        const filtered = prev.filter((i) => !missingKeys.has(pathKey(i.path)));
-        if (filtered.length !== prev.length) {
-          const removedIds = new Set(
-            prev.filter((i) => missingKeys.has(pathKey(i.path))).map((i) => i.id)
-          );
-          setSelectedIds((sel) => {
-            const nextSel = new Set(sel);
-            removedIds.forEach((id) => nextSel.delete(id));
-            return nextSel;
-          });
-        }
-        return filtered;
-      });
+      if (!missingPaths?.length) return;
+      const missing = new Set(missingPaths.map(pathKey));
+      const ids = new Set(latestRef.current.items.filter((i) => missing.has(pathKey(i.path))).map((i) => i.id));
+      dispatch({ type: 'remove', ids, missing: true });
       showToast('原文件已被移动或删除，已从暂存架移除', true);
     });
 
     const unsubDragOutDone = window.dropShelf.onDragOutCompleted((draggedPaths) => {
       clearOutboundDragLock();
       if (!latestRef.current.autoRemoveOnDragOut || !draggedPaths?.length) return;
-
-      const draggedKeys = new Set(draggedPaths.map(pathKey));
-      const matchingIds = new Set(
-        latestRef.current.items
-          .filter((i) => draggedKeys.has(pathKey(i.path)))
-          .map((i) => i.id)
-      );
-
-      if (matchingIds.size === 0) return;
-
-      if (lastSelectedIdRef.current && matchingIds.has(lastSelectedIdRef.current)) {
-        lastSelectedIdRef.current = null;
-      }
-      setItems((prev) => prev.filter((i) => !matchingIds.has(i.id)));
-      setSelectedIds((sel) => {
-        if (sel.size === 0) return sel;
-        const next = new Set(sel);
-        matchingIds.forEach((id) => next.delete(id));
-        return next;
-      });
-      showToast(`已拖出并移出 ${matchingIds.size} 项`);
+      const paths = new Set(draggedPaths.map(pathKey));
+      const ids = new Set(latestRef.current.items.filter((i) => paths.has(pathKey(i.path))).map((i) => i.id));
+      removeRows(ids, `已拖出并移出 ${ids.size} 项`);
     });
 
-    // Rehydrate saved paths from previous session (automatically pruning deleted files)
+    // Restore the old path-only format too. Missing timestamps preserve the stored order.
+    let cancelled = false;
     (async () => {
       try {
         const raw = localStorage.getItem(STAGED_STORAGE_KEY);
-        if (raw) {
-          lastPersistedJsonRef.current = raw;
-          const savedPaths = JSON.parse(raw);
-          if (Array.isArray(savedPaths) && savedPaths.length > 0) {
-            const restored = await window.dropShelf.inspectFiles(savedPaths);
-            if (restored.length > 0) {
-              setItems(restored);
-            }
-          }
+        if (!raw) return;
+        const savedPaths = JSON.parse(raw);
+        if (!Array.isArray(savedPaths) || !savedPaths.length) return;
+        const restored = await window.dropShelf.inspectFiles(savedPaths);
+        if (cancelled) return;
+        let times: Record<string, number> = {};
+        try {
+          times = JSON.parse(localStorage.getItem(ADDED_AT_KEY) || '{}') ?? {};
+        } catch {
+          // The path list is usable even if optional sort metadata is corrupt.
         }
+        dispatch({
+          type: 'hydrate',
+          items: restored.map((item, i) => ({
+            ...item, addedAt: Number.isFinite(times[item.id]) ? times[item.id] : -i,
+          })),
+        });
       } catch {
         // Ignore corrupt localStorage entries
       } finally {
-        setHasHydratedItems(true);
+        if (!cancelled) setHasHydratedItems(true);
       }
     })();
 
-    const handleWindowBlurOrDragEnd = () => {
+    const handleWindowBlurOrDragEnd = (event: Event) => {
       resetIncomingDragState();
       clearOutboundDragLock();
+      if (event.type === 'blur') {
+        setShowMoreMenu(false);
+        setShowImageTools(false);
+      }
     };
 
     window.addEventListener('dragend', handleWindowBlurOrDragEnd);
     window.addEventListener('blur', handleWindowBlurOrDragEnd);
 
     return () => {
+      cancelled = true;
+      unsubCapture();
       unsubState();
       unsubCursorLeft();
       unsubMissing();
@@ -485,7 +500,7 @@ export const App: React.FC = () => {
       window.removeEventListener('dragend', handleWindowBlurOrDragEnd);
       window.removeEventListener('blur', handleWindowBlurOrDragEnd);
     };
-  }, [clearOutboundDragLock, resetIncomingDragState, showToast]);
+  }, [cancelReorder, clearOutboundDragLock, handlePasteFromMain, removeRows, resetIncomingDragState, showToast]);
 
   // Persist staged item paths only when serialized list actually changes
   useEffect(() => {
@@ -494,6 +509,9 @@ export const App: React.FC = () => {
       const serialized = JSON.stringify(items.map((i) => i.path));
       if (serialized !== lastPersistedJsonRef.current) {
         localStorage.setItem(STAGED_STORAGE_KEY, serialized);
+        localStorage.setItem(ADDED_AT_KEY, JSON.stringify(Object.fromEntries(
+          items.map((i) => [i.id, i.addedAt])
+        )));
         lastPersistedJsonRef.current = serialized;
       }
     } catch {
@@ -577,9 +595,11 @@ export const App: React.FC = () => {
       if (e.key === 'Escape') {
         resetIncomingDragState();
         clearOutboundDragLock();
-        if (current.renameTarget) {
+        if (cancelReorder()) {
           e.preventDefault();
-          setRenameTarget(null);
+        } else if (current.renameTargets) {
+          e.preventDefault();
+          if (!current.isRenamingCopy) setRenameTargets(null);
         } else if (current.quickLookItem) {
           e.preventDefault();
           setQuickLookItem(null);
@@ -588,14 +608,20 @@ export const App: React.FC = () => {
         } else if (current.showMoreMenu) {
           setShowMoreMenu(false);
         } else if (current.selectedIds.size > 0) {
-          setSelectedIds(new Set());
+          dispatch({ type: 'select', ids: new Set() });
         } else if (!current.isPinned && window.dropShelf) {
           window.dropShelf.setExpanded(false);
         }
         return;
       }
 
-      if (isInputFocused || current.renameTarget) return;
+      if (isInputFocused || current.renameTargets || current.reordering || e.isComposing) return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (!e.repeat) void undoRemoval();
+        return;
+      }
 
       // Space: macOS Quick Look toggle on selected item
       if (
@@ -611,11 +637,9 @@ export const App: React.FC = () => {
           return;
         }
         if (current.selectedIds.size > 0 && current.items.length > 0) {
-          const anchor =
-            lastSelectedIdRef.current &&
-            current.selectedIds.has(lastSelectedIdRef.current)
-              ? current.items.find((i) => i.id === lastSelectedIdRef.current)
-              : null;
+          const anchor = current.anchor && current.selectedIds.has(current.anchor)
+            ? current.items.find((i) => i.id === current.anchor)
+            : null;
           const targetItem =
             anchor ||
             current.items.find((i) => current.selectedIds.has(i.id)) ||
@@ -642,9 +666,8 @@ export const App: React.FC = () => {
         e.preventDefault();
         const activeId =
           current.quickLookItem?.id ||
-          (lastSelectedIdRef.current &&
-          current.selectedIds.has(lastSelectedIdRef.current)
-            ? lastSelectedIdRef.current
+          (current.anchor && current.selectedIds.has(current.anchor)
+            ? current.anchor
             : current.items.find((i) => current.selectedIds.has(i.id))?.id) ||
           current.items[0].id;
 
@@ -657,8 +680,7 @@ export const App: React.FC = () => {
               : Math.min(current.items.length - 1, curIdx + 1);
         const nextItem = current.items[nextIdx];
         if (nextItem) {
-          lastSelectedIdRef.current = nextItem.id;
-          setSelectedIds(new Set([nextItem.id]));
+          dispatch({ type: 'select', ids: new Set([nextItem.id]), anchor: nextItem.id });
           if (current.quickLookItem) {
             setQuickLookItem(nextItem);
           }
@@ -674,7 +696,7 @@ export const App: React.FC = () => {
       ) {
         if (!current.quickLookItem && current.items.length > 0) {
           e.preventDefault();
-          setSelectedIds(new Set(current.items.map((i) => i.id)));
+          dispatch({ type: 'select', ids: new Set(current.items.map((i) => i.id)) });
         }
         return;
       }
@@ -695,15 +717,13 @@ export const App: React.FC = () => {
 
       if ((e.key === 'Delete' || e.key === 'Backspace') && current.selectedIds.size > 0) {
         e.preventDefault();
-        const toRemove = current.selectedIds;
-        setItems((prev) => prev.filter((i) => !toRemove.has(i.id)));
-        setSelectedIds(new Set());
+        removeRows(current.selectedIds);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [clearOutboundDragLock, handleCopyPaths, resetIncomingDragState]);
+  }, [cancelReorder, clearOutboundDragLock, handleCopyPaths, removeRows, resetIncomingDragState, undoRemoval]);
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (isOutboundDragRef.current || !hasFilesPayload(e)) return;
@@ -766,63 +786,28 @@ export const App: React.FC = () => {
     mergeIncomingItems(picked);
   }, [mergeIncomingItems]);
 
-  const toggleSelect = useCallback((id: string, shiftKey = false) => {
-    const currentItems = latestRef.current.items;
-    const anchorId = lastSelectedIdRef.current;
-
-    if (shiftKey && anchorId && anchorId !== id) {
-      const anchorIdx = currentItems.findIndex((i) => i.id === anchorId);
-      const targetIdx = currentItems.findIndex((i) => i.id === id);
-      if (anchorIdx !== -1 && targetIdx !== -1) {
-        const start = Math.min(anchorIdx, targetIdx);
-        const end = Math.max(anchorIdx, targetIdx);
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (let idx = start; idx <= end; idx++) {
-            next.add(currentItems[idx].id);
-          }
-          return next;
-        });
-        return;
-      }
-    }
-
-    lastSelectedIdRef.current = id;
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggleSelect = useCallback((id: string, shift = false) => {
+    dispatch({ type: 'toggle', id, shift });
   }, []);
 
   const toggleSelectAll = () => {
-    if (selectedIds.size === items.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(items.map((i) => i.id)));
-    }
+    dispatch({ type: 'select', ids: selectedIds.size === items.length
+      ? new Set() : new Set(items.map((i) => i.id)) });
   };
 
-  const removeItem = useCallback((id: string) => {
-    if (lastSelectedIdRef.current === id) {
-      lastSelectedIdRef.current = null;
-    }
-    setItems((prev) => prev.filter((i) => i.id !== id));
-    setSelectedIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-  }, []);
+  const removeItem = useCallback((id: string) => removeRows(new Set([id])), [removeRows]);
 
   const clearAll = () => {
-    lastSelectedIdRef.current = null;
-    setItems([]);
-    setSelectedIds(new Set());
+    removeRows(new Set(items.map((i) => i.id)), '已清空暂存架');
     setShowMoreMenu(false);
   };
+
+  const nudgeRow = useCallback((id: string, direction: number) => {
+    const rows = latestRef.current.items;
+    const index = rows.findIndex((i) => i.id === id);
+    const neighbor = rows[index + direction];
+    if (neighbor) dispatch({ type: 'move', id, target: neighbor.id, after: direction > 0 });
+  }, []);
 
   const handleNativeDragOut = useCallback(
     (e: React.DragEvent, clickedItem?: ShelfItem) => {
@@ -870,16 +855,12 @@ export const App: React.FC = () => {
         customZipName.trim() || undefined
       );
 
-      setItems((prev) => {
-        const remaining = clearAfterZip
-          ? prev.filter((i) => !sourceIds.has(i.id))
-          : prev;
-        return [zipItem, ...remaining.filter((i) => i.id !== zipItem.id)];
+      dispatch({
+        type: 'add', items: [zipItem], select: true, time: Date.now(),
+        replace: clearAfterZip ? sourceIds : undefined,
       });
-      lastSelectedIdRef.current = zipItem.id;
-      setSelectedIds(new Set([zipItem.id]));
       setCustomZipName('');
-      showToast(`已归档为 ${zipItem.name}`);
+      showToast(`已归档为 ${zipItem.name}`, false, { undo: clearAfterZip });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '归档失败';
       showToast(msg, true);
@@ -946,13 +927,7 @@ export const App: React.FC = () => {
       }
 
       if (createdItems.length > 0) {
-        const createdIds = new Set(createdItems.map((i) => i.id));
-        setItems((prev) => [
-          ...createdItems,
-          ...prev.filter((i) => !createdIds.has(i.id)),
-        ]);
-        lastSelectedIdRef.current = createdItems[0].id;
-        setSelectedIds(createdIds);
+        dispatch({ type: 'add', items: createdItems, select: true, time: Date.now() });
 
         if (totalInputBytes > 0 && totalOutputBytes < totalInputBytes) {
           const savedPct = Math.max(
@@ -996,9 +971,7 @@ export const App: React.FC = () => {
       const pdfItem = await window.dropShelf.mergeImagesToPdf(
         targets.map((i) => i.path)
       );
-      setItems((prev) => [pdfItem, ...prev.filter((i) => i.id !== pdfItem.id)]);
-      lastSelectedIdRef.current = pdfItem.id;
-      setSelectedIds(new Set([pdfItem.id]));
+      dispatch({ type: 'add', items: [pdfItem], select: true, time: Date.now() });
       showToast(`已生成 ${pdfItem.name}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '合并 PDF 失败';
@@ -1041,50 +1014,44 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  const openRenameCopySheet = useCallback((item: ShelfItem) => {
-    if (item.isDirectory) return;
-    const ext = item.ext || '';
-    const stem =
-      ext && item.name.toLowerCase().endsWith(ext.toLowerCase())
-        ? item.name.slice(0, item.name.length - ext.length)
-        : item.name;
+  const openRenameCopySheet = useCallback((targets: ShelfItem[]) => {
+    if (!targets.length || targets.some((i) => i.isDirectory) || latestRef.current.isRenamingCopy) return;
     setShowMoreMenu(false);
     setShowImageTools(false);
     setQuickLookItem(null);
-    setRenameInput(stem);
-    setRenameTarget(item);
+    setRenameTargets(targets);
   }, []);
 
-  const handleSubmitRenameCopy = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!renameTarget || isRenamingCopy) return;
-    const trimmed = renameInput.trim();
-    if (!trimmed) {
-      showToast('请输入新文件名称', true);
-      return;
-    }
-
-    setIsRenamingCopy(true);
+  const handleSubmitRenameCopy = async (names: string[]) => {
+    if (!renameTargets || isRenamingCopy) return;
+    const created: ShelfItem[] = [];
+    let lastError = '';
+    let nextProgressUpdate = 0;
     try {
-      const copied = await window.dropShelf.createRenamedCopy(
-        renameTarget.path,
-        trimmed
-      );
-      setItems((prev) => [
-        copied,
-        ...prev.filter((i) => i.id !== copied.id),
-      ]);
-      lastSelectedIdRef.current = copied.id;
-      setSelectedIds(new Set([copied.id]));
-      setRenameTarget(null);
-      showToast(`已生成副本 ${copied.name}`);
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : '生成重命名副本失败',
-        true
-      );
+      // Bound disk and thumbnail work to one copy at a time; keep original numbering on failure.
+      for (const [index, source] of renameTargets.entries()) {
+        const now = performance.now();
+        if (now >= nextProgressUpdate || index === renameTargets.length - 1) {
+          setRenameProgress(index + 1);
+          nextProgressUpdate = now + 100;
+        }
+        try {
+          created.push(await window.dropShelf.createRenamedCopy(source.path, names[index]));
+        } catch (err) {
+          lastError = err instanceof Error ? err.message.replace(/^.*?Error: /, '') : '生成副本失败';
+        }
+      }
+      if (!created.length) {
+        showToast(lastError || '生成副本失败', true);
+        return;
+      }
+      dispatch({ type: 'add', items: created, select: true, time: Date.now() });
+      setRenameTargets(null);
+      const failed = renameTargets.length - created.length;
+      if (failed) showToast(`已生成 ${created.length} 个副本，${failed} 项失败`, true);
+      else showToast(created.length === 1 ? `已生成副本 ${created[0].name}` : `已生成 ${created.length} 个副本`);
     } finally {
-      setIsRenamingCopy(false);
+      setRenameProgress(0);
     }
   };
 
@@ -1096,20 +1063,21 @@ export const App: React.FC = () => {
 
       if (!activeSelectionIds.has(item.id)) {
         activeSelectionIds = new Set([item.id]);
-        lastSelectedIdRef.current = item.id;
-        setSelectedIds(activeSelectionIds);
+        dispatch({ type: 'select', ids: activeSelectionIds, anchor: item.id });
       }
 
       setShowMoreMenu(false);
       setShowImageTools(false);
 
+      const targets = cur.items.filter((i) => activeSelectionIds.has(i.id));
       const action = await window.dropShelf.showItemContextMenu({
         id: item.id,
         path: item.path,
         name: item.name,
         isDirectory: item.isDirectory,
         isTempArtifact: Boolean(item.isZipResult || item.tempKind),
-        selectedCount: activeSelectionIds.size,
+        selectedCount: targets.length,
+        canBatchRename: targets.every((i) => !i.isDirectory),
       });
 
       if (!action) return;
@@ -1121,32 +1089,15 @@ export const App: React.FC = () => {
       } else if (action === 'reveal') {
         void handleReveal(item.path);
       } else if (action === 'rename-copy') {
-        openRenameCopySheet(item);
+        openRenameCopySheet([item]);
+      } else if (action === 'batch-rename') {
+        openRenameCopySheet(targets);
       } else if (action === 'save-as') {
         void handleSaveAs(item);
       } else if (action === 'copy') {
-        const latestSel = latestRef.current.selectedIds;
-        const paths =
-          latestSel.has(item.id) && latestSel.size > 1
-            ? latestRef.current.items
-                .filter((i) => latestSel.has(i.id))
-                .map((i) => i.path)
-            : [item.path];
-        void handleCopyPaths(paths);
+        void handleCopyPaths(targets.map((i) => i.path));
       } else if (action === 'remove') {
-        const latestSel = latestRef.current.selectedIds;
-        if (latestSel.has(item.id) && latestSel.size > 1) {
-          if (
-            lastSelectedIdRef.current &&
-            latestSel.has(lastSelectedIdRef.current)
-          ) {
-            lastSelectedIdRef.current = null;
-          }
-          setItems((prev) => prev.filter((i) => !latestSel.has(i.id)));
-          setSelectedIds(new Set());
-        } else {
-          removeItem(item.id);
-        }
+        removeRows(activeSelectionIds);
       }
     },
     [
@@ -1155,7 +1106,7 @@ export const App: React.FC = () => {
       handleReveal,
       handleSaveAs,
       openRenameCopySheet,
-      removeItem,
+      removeRows,
     ]
   );
 
@@ -1179,7 +1130,7 @@ export const App: React.FC = () => {
         className={`absolute top-1/2 -translate-y-1/2 z-20 transition-[transform,opacity] duration-300 apple-spring ${
           isRight ? 'right-1' : 'left-1'
         } ${
-          shelfState.isExpanded
+          (shelfState.isExpanded || !shelfState.showEdgeHandle)
             ? 'opacity-0 scale-95 pointer-events-none'
             : 'opacity-100 scale-100'
         }`}
@@ -1198,6 +1149,15 @@ export const App: React.FC = () => {
           )}
         </div>
       </div>
+
+      {!shelfState.isExpanded && toast?.capture && (
+        <div className={`pointer-events-none absolute top-1/2 -translate-y-1/2 ${isRight ? 'right-6' : 'left-6'}`}>
+          <div role="status" className="apple-item-enter flex items-center gap-1.5 max-w-[284px] rounded-full bg-[#1D1D1F]/[0.94] px-3 py-1.5 text-white text-[11.5px] shadow-md">
+            {toast.isWarning ? <AlertCircle className="h-3.5 w-3.5 text-[#FF9500] shrink-0" /> : <Check className="h-3.5 w-3.5 text-[#34C759] shrink-0" />}
+            <span className="truncate">{toast.text}</span>
+          </div>
+        </div>
+      )}
 
       {/* Main Apple Floating Sheet (completely unmounted from DOM while collapsed in background) */}
       {isSheetMounted && (
@@ -1232,7 +1192,7 @@ export const App: React.FC = () => {
                 : 'opacity-0 -translate-y-2 scale-95'
             }`}
           >
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1D1D1F]/92 text-white text-[11.5px] font-medium shadow-[0_6px_20px_rgba(0,0,0,0.25)] max-w-[300px]">
+            <div role="status" className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1D1D1F]/[0.94] text-white text-[11.5px] font-medium shadow-[0_6px_20px_rgba(0,0,0,0.25)] max-w-[300px]">
               {toast?.isWarning ? (
                 <span className="w-3.5 h-3.5 rounded-full bg-[#FF9500] text-white flex items-center justify-center shrink-0">
                   <AlertCircle className="w-2.5 h-2.5 stroke-[2.8]" />
@@ -1243,6 +1203,12 @@ export const App: React.FC = () => {
                 </span>
               )}
               <span className="truncate">{toast?.text}</span>
+              {toast?.undo && history.length > 0 && (
+                <button
+                  type="button" onClick={undoRemoval}
+                  className="pointer-events-auto shrink-0 pl-2 border-l border-white/25 text-[#78BEFF] font-semibold hover:text-white"
+                >撤销</button>
+              )}
             </div>
           </div>
 
@@ -1257,89 +1223,14 @@ export const App: React.FC = () => {
           )}
 
           {/* Rename Copy Sheet (creates clean-named staging copy without touching original file) */}
-          {renameTarget && (
-            <div
-              onMouseDown={(e) => {
-                if (e.target === e.currentTarget && !isRenamingCopy) {
-                  setRenameTarget(null);
-                }
-              }}
-              className="absolute inset-0 z-30 flex items-center justify-center p-4 bg-black/25"
-            >
-              <form
-                onSubmit={handleSubmitRenameCopy}
-                className={`apple-item-enter w-full p-3.5 rounded-[16px] shadow-[0_14px_36px_rgba(0,0,0,0.28)] border ${
-                  isDark
-                    ? 'bg-[#2C2C2E]/[0.99] border-white/14 text-[#F5F5F7]'
-                    : 'bg-white/[0.99] border-black/[0.09] text-[#1D1D1F]'
-                } space-y-2.5`}
-              >
-                <div>
-                  <div className="text-[13px] font-semibold tracking-[-0.01em]">
-                    重命名副本
-                  </div>
-                  <div
-                    className={`text-[11px] mt-0.5 leading-snug ${
-                      isDark ? 'text-[#98989D]' : 'text-[#86868B]'
-                    }`}
-                  >
-                    以干净文件名生成新副本上架，不修改磁盘原文件
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <input
-                    ref={renameInputRef}
-                    type="text"
-                    value={renameInput}
-                    disabled={isRenamingCopy}
-                    onChange={(e) => setRenameInput(e.target.value)}
-                    placeholder="输入新名称"
-                    className={`min-w-0 flex-1 px-2.5 py-1.5 rounded-[9px] text-[12.5px] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/55 ${
-                      isDark
-                        ? 'bg-black/40 text-white placeholder:text-[#636366]'
-                        : 'bg-black/[0.055] text-[#1D1D1F] placeholder:text-[#AEAEB2]'
-                    }`}
-                  />
-                  {renameTarget.ext && (
-                    <span
-                      className={`px-2 py-1.5 rounded-[8px] text-[11.5px] font-medium shrink-0 select-none ${
-                        isDark
-                          ? 'bg-white/10 text-[#98989D]'
-                          : 'bg-black/[0.05] text-[#6E6E73]'
-                      }`}
-                    >
-                      {renameTarget.ext}
-                    </span>
-                  )}
-                </div>
-
-                <div className="flex items-center justify-end gap-1.5 pt-0.5">
-                  <button
-                    type="button"
-                    disabled={isRenamingCopy}
-                    onClick={() => setRenameTarget(null)}
-                    className={`h-7 px-3 rounded-full text-[12px] font-medium transition-colors ${
-                      isDark
-                        ? 'bg-white/10 hover:bg-white/15 text-[#E5E5EA]'
-                        : 'bg-black/[0.06] hover:bg-black/[0.1] text-[#1D1D1F]'
-                    }`}
-                  >
-                    取消
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isRenamingCopy || !renameInput.trim()}
-                    className="h-7 px-3.5 rounded-full bg-[#007AFF] hover:bg-[#0071EB] active:scale-[0.98] disabled:opacity-50 text-white text-[12px] font-medium shadow-sm inline-flex items-center gap-1 transition-[background-color,transform,opacity]"
-                  >
-                    {isRenamingCopy && (
-                      <Loader2 className="w-3 h-3 animate-spin" />
-                    )}
-                    <span>生成副本</span>
-                  </button>
-                </div>
-              </form>
-            </div>
+          {renameTargets && (
+            <RenameSheet
+              items={renameTargets}
+              isDark={isDark}
+              progress={renameProgress}
+              onClose={() => setRenameTargets(null)}
+              onSubmit={handleSubmitRenameCopy}
+            />
           )}
 
           {/* Gentle Apple AirDrop-style Drop Overlay */}
@@ -1389,6 +1280,14 @@ export const App: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-0.5">
+              {!items.length && (
+                <button
+                  type="button" title="偏好设置" aria-expanded={showMoreMenu}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => setShowMoreMenu((v) => !v)}
+                  className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${headerBtnBase}`}
+                ><Ellipsis className="w-4 h-4" /></button>
+              )}
               <button
                 type="button"
                 title={isDark ? '切换为浅色磨砂玻璃' : '切换为深空灰毛玻璃'}
@@ -1446,7 +1345,7 @@ export const App: React.FC = () => {
           </header>
 
           {/* Main Content Canvas */}
-          <main className="flex-1 overflow-y-auto px-2.5 py-2 space-y-0.5">
+          <main ref={listRef} className="flex-1 overflow-y-auto px-2.5 py-2 space-y-0.5">
             {items.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-6">
                 <div
@@ -1512,12 +1411,17 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
+                {history.length > 0 && (
+                  <button type="button" onClick={undoRemoval} className="mt-3 text-[12px] font-medium text-[#007AFF] hover:opacity-80">
+                    撤销上次移出（{history[0].rows.length} 项）
+                  </button>
+                )}
                 <span
                   className={`mt-6 text-[11px] ${
                     isDark ? 'text-[#636366]' : 'text-[#AEAEB2]'
                   }`}
                 >
-                  {shelfState.shakeToWake ? '晃动鼠标或 ' : ''}
+                  {shelfState.shakeToWake && !shelfState.sensorsPaused ? '晃动鼠标或 ' : ''}
                   {shelfState.hotkey} 呼出 · Ctrl+V 粘贴截图与文本
                 </span>
               </div>
@@ -1532,6 +1436,8 @@ export const App: React.FC = () => {
                   onToggleSelect={toggleSelect}
                   onRemove={removeItem}
                   onDragStartItem={handleNativeDragOut}
+                  onReorder={items.length > 1 ? startReorder : undefined}
+                  onNudge={nudgeRow}
                   onCopy={handleCopySingle}
                   onReveal={handleReveal}
                   onOpen={handleOpen}
@@ -1541,6 +1447,72 @@ export const App: React.FC = () => {
               ))
             )}
           </main>
+
+          {showMoreMenu && (
+            <div ref={menuRef} className={`absolute inset-x-3 z-30 ${items.length ? 'bottom-[54px]' : 'top-[50px]'}`}>
+              <ShelfMenu
+                isDark={isDark} shelf={shelfState} empty={!items.length}
+                autoRemove={autoRemoveOnDragOut} clearAfterZip={clearAfterZip}
+                onToggleAutoRemove={handleToggleAutoRemoveOnDrag}
+                onToggleClearAfterZip={handleToggleClearAfterZip}
+                onToggleShake={handleToggleShakeToWake}
+                onPreference={updatePreference}
+              >
+                <label className="block text-[11px] font-medium">
+                  归档名称
+                  <input
+                    type="text" value={customZipName} onChange={(e) => setCustomZipName(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) handlePackZip(); }}
+                    placeholder="自动命名 (DropShelf-时间.zip)"
+                    className={`mt-1 w-full px-2.5 py-1.5 rounded-[9px] text-[12px] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/55 ${
+                      isDark ? 'bg-black/35 text-white placeholder:text-[#636366]' : 'bg-black/[0.05] text-[#1D1D1F] placeholder:text-[#AEAEB2]'
+                    }`}
+                  />
+                </label>
+                {items.length > 1 && (
+                  <div className="space-y-1.5 py-1">
+                    <div className="text-[11px] font-medium">列表排序</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(['name', 'size', 'recent'] as const).map((order, i) => (
+                        <button
+                          key={order} type="button"
+                          onClick={() => {
+                            dispatch({ type: 'sort', order });
+                            setShowMoreMenu(false);
+                            listRef.current?.scrollTo(0, 0);
+                          }}
+                          className={`text-[11.5px] h-7 rounded-[8px] font-medium transition-colors ${
+                            isDark ? 'bg-white/[0.08] hover:bg-white/15' : 'bg-black/[0.045] hover:bg-black/10'
+                          }`}
+                        >{['名称 ↑', '大小 ↓', '最近添加'][i]}</button>
+                      ))}
+                    </div>
+                    <p className={`text-[10.5px] ${isDark ? 'text-[#98989D]' : 'text-[#6E6E73]'}`}>
+                      拖动行左侧手柄可调整顺序，合并 PDF 时按此排序
+                    </p>
+                  </div>
+                )}
+                {targetItemsForAction.length > 1 && targetItemsForAction.every((i) => !i.isDirectory) && (
+                  <button
+                    type="button" disabled={isRenamingCopy} onClick={() => openRenameCopySheet(targetItemsForAction)}
+                    className="block text-[12px] text-[#007AFF] font-medium hover:opacity-80"
+                  >批量重命名副本…（{targetItemsForAction.length} 项）</button>
+                )}
+                {history.length > 0 && (
+                  <button
+                    type="button" className="block text-[12px] text-[#007AFF] font-medium hover:opacity-80"
+                    onClick={() => { setShowMoreMenu(false); void undoRemoval(); }}
+                  >撤销上次移出（{history[0].rows.length} 项）</button>
+                )}
+                <div className={`pt-2 border-t ${dividerColor} flex items-center justify-between text-[12px] font-medium text-[#007AFF]`}>
+                  <button type="button" onClick={() => { setShowMoreMenu(false); handleTriggerPasteClick(); }}>粘贴</button>
+                  <button type="button" onClick={() => { setShowMoreMenu(false); void handlePickFiles(); }}>添加文件…</button>
+                  <button type="button" onClick={() => { setShowMoreMenu(false); void handlePickFolders(); }}>添加文件夹…</button>
+                  <button type="button" onClick={clearAll} className="text-[#FF3B30]">清空暂存架</button>
+                </div>
+              </ShelfMenu>
+            </div>
+          )}
 
           {/* Clean Apple Control-Bar Footer (only visible when items exist) */}
           {items.length > 0 && (
@@ -1695,157 +1667,6 @@ export const App: React.FC = () => {
                 </div>
               )}
 
-              {showMoreMenu && (
-                <div
-                  ref={menuRef}
-                  className={`apple-item-enter absolute bottom-[54px] right-3 left-3 z-30 p-3 rounded-[16px] shadow-[0_12px_32px_rgba(0,0,0,0.22)] border ${
-                    isDark
-                      ? 'bg-[#2C2C2E]/[0.98] border-white/12 text-[#F5F5F7]'
-                      : 'bg-white/[0.98] border-black/[0.08] text-[#1D1D1F]'
-                  } space-y-2`}
-                >
-                  <div>
-                    <label
-                      className={`block text-[11px] font-medium mb-1 ${
-                        isDark ? 'text-[#98989D]' : 'text-[#86868B]'
-                      }`}
-                    >
-                      归档名称
-                    </label>
-                    <input
-                      type="text"
-                      value={customZipName}
-                      onChange={(e) => setCustomZipName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') handlePackZip();
-                      }}
-                      placeholder="自动命名 (DropShelf-时间.zip)"
-                      className={`w-full px-2.5 py-1.5 rounded-[9px] text-[12px] focus:outline-none focus:ring-2 focus:ring-[#007AFF]/50 ${
-                        isDark
-                          ? 'bg-black/35 text-white placeholder:text-[#636366]'
-                          : 'bg-black/[0.05] text-[#1D1D1F] placeholder:text-[#AEAEB2]'
-                      }`}
-                    />
-                  </div>
-
-                  {/* iOS-style Toggle Switch: Clear after ZIP */}
-                  <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[12px]">归档后收起原文件</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={clearAfterZip}
-                      onClick={handleToggleClearAfterZip}
-                      className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
-                        clearAfterZip
-                          ? 'bg-[#34C759]'
-                          : isDark
-                            ? 'bg-white/20'
-                            : 'bg-black/15'
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ${
-                          clearAfterZip ? 'translate-x-4' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  {/* iOS-style Toggle Switch: Auto-remove after Drag Out */}
-                  <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[12px]">拖出后自动移出暂存架</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={autoRemoveOnDragOut}
-                      onClick={handleToggleAutoRemoveOnDrag}
-                      className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
-                        autoRemoveOnDragOut
-                          ? 'bg-[#34C759]'
-                          : isDark
-                            ? 'bg-white/20'
-                            : 'bg-black/15'
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ${
-                          autoRemoveOnDragOut ? 'translate-x-4' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  {/* iOS-style Toggle Switch: Shake-to-Wake */}
-                  <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[12px]">晃动鼠标呼出暂存架</span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={shelfState.shakeToWake}
-                      onClick={handleToggleShakeToWake}
-                      className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
-                        shelfState.shakeToWake
-                          ? 'bg-[#34C759]'
-                          : isDark
-                            ? 'bg-white/20'
-                            : 'bg-black/15'
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ${
-                          shelfState.shakeToWake ? 'translate-x-4' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  <div
-                    className={`pt-2 border-t ${dividerColor} flex items-center justify-between`}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowMoreMenu(false);
-                          handleTriggerPasteClick();
-                        }}
-                        className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
-                      >
-                        粘贴
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowMoreMenu(false);
-                          handlePickFiles();
-                        }}
-                        className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
-                      >
-                        添加文件…
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowMoreMenu(false);
-                          handlePickFolders();
-                        }}
-                        className="text-[12px] font-medium text-[#007AFF] hover:opacity-80"
-                      >
-                        添加文件夹…
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={clearAll}
-                      className="text-[12px] font-medium text-[#FF3B30] hover:opacity-80"
-                    >
-                      清空暂存架
-                    </button>
-                  </div>
-                </div>
-              )}
-
               <div className="flex items-center gap-1.5">
                 {/* Tactile Draggable Stack Pill */}
                 <div
@@ -1914,7 +1735,7 @@ export const App: React.FC = () => {
                 {/* More Options Circle Button */}
                 <button
                   type="button"
-                  title="归档选项与清空"
+                  title="更多操作与偏好设置" aria-expanded={showMoreMenu}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={() => {
                     setShowImageTools(false);

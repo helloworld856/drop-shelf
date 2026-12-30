@@ -7,12 +7,16 @@ export interface UserPreferences {
   dockSide: DockSide;
   isPinned: boolean;
   shakeToWake: boolean;
+  captureEnabled: boolean;
+  showEdgeHandle: boolean;
 }
 
 const DEFAULT_PREFS: UserPreferences = {
   dockSide: 'right',
   isPinned: false,
   shakeToWake: true,
+  captureEnabled: false,
+  showEdgeHandle: true,
 };
 
 function getPrefsPath(): string {
@@ -31,6 +35,8 @@ export function loadPreferences(): UserPreferences {
         typeof raw?.shakeToWake === 'boolean'
           ? raw.shakeToWake
           : DEFAULT_PREFS.shakeToWake,
+      captureEnabled: raw?.captureEnabled === true,
+      showEdgeHandle: raw?.showEdgeHandle !== false,
     };
   } catch {
     return { ...DEFAULT_PREFS };

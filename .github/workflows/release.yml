@@ -58,7 +58,15 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    env:
+      RELEASE_NOTES: docs/releases/${{ github.ref_name }}.md
     steps:
+      - name: Checkout version notes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -68,6 +76,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ hashFiles(env.RELEASE_NOTES) != '' && env.RELEASE_NOTES || '' }}
           generate_release_notes: true
           files: |
             artifacts/*.exe

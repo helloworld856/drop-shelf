@@ -75,6 +75,36 @@ body,
   contain-intrinsic-size: auto 56px;
 }
 
+.shelf-row-virtual[data-moving] {
+  background-color: rgba(0, 122, 255, 0.12);
+  cursor: grabbing;
+}
+
+/* The six dots only need paint on the active row. */
+.shelf-row-virtual:hover .shelf-grip::before,
+.shelf-row-virtual[data-moving] .shelf-grip::before,
+.shelf-grip:focus-visible::before {
+  content: '';
+  width: 8px;
+  height: 12px;
+  background: radial-gradient(circle, currentColor 1px, transparent 1.25px) 0 0 / 4px 4px;
+}
+
+.shelf-row-virtual[data-moving] .shelf-grip { opacity: 1; }
+
+.shelf-row-virtual[data-insert]:not([data-moving])::after {
+  content: '';
+  position: absolute;
+  inset-inline: 10px;
+  height: 2px;
+  border-radius: 2px;
+  background: #007aff;
+  pointer-events: none;
+}
+
+.shelf-row-virtual[data-insert="before"]::after { top: 0; }
+.shelf-row-virtual[data-insert="after"]::after { bottom: 0; }
+
 @media (prefers-reduced-motion: reduce) {
   .apple-item-enter {
     animation: none;
